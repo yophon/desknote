@@ -13,4 +13,8 @@ namespace Gfx
     ID2D1Factory* D2D();
     IDWriteFactory* DW();
     D2D1_COLOR_F Color(u32 argb);
+    // 图片（image_win.cpp）：缓存的位图、WIC 工厂随 ReleaseAll 一起释放
+    bool ImagesHeld();
+    void ReleaseImages();
+    bool DibToPng(const void* dib, int len, Bytes* out); // 剪贴板的 CF_DIB 转 PNG
 }

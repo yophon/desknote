@@ -270,6 +270,7 @@ void App::CheckReminders()
         }
         if (!count) continue;
         Str text = first->text.Replace(L"\n", L" ");
+        if (!text.Trim().n && first->image.n) text = L"[图片]"; // 只有图的条目
         if (text.n > 60) { text.Truncate(60); text += L"…"; }
         if (count > 1) { text += L"（另有 "; text.Int(count - 1).Append(L" 条）"); }
         w->OnRemindersFired();

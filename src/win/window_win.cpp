@@ -1,6 +1,7 @@
 // 窗口接口（ui/window.h）的 Windows 实现：对话框窗口、原生输入框、模态循环、确认框
 #include "ui.h"
 #include "window_win.h"
+#include "gfx_d2d.h"
 #include <windowsx.h>
 #include <dwmapi.h>
 #include <imm.h>
@@ -706,6 +707,23 @@ static LRESULT CALLBACK NoteProc(HWND hw, UINT m, WPARAM wp, LPARAM lp)
         e.timer = (int)wp;
         Send(w, e);
         return 0;
+    case WM_DROPFILES:
+    {
+        // 从资源管理器拖进来的文件（便签里加图片）
+        HDROP hd = (HDROP)wp;
+        POINT pt = {};
+        DragQueryPoint(hd, &pt);
+        UINT n = DragQueryFileW(hd, 0xFFFFFFFF, nullptr, 0);
+        wchar_t buf[1024];
+        for (UINT i = 0; i < n && i < 64; i++)
+            if (DragQueryFileW(hd, i, buf, 1024) > 0) { e.files += buf; e.files += L'\n'; }
+        DragFinish(hd);
+        e.type = EvDropFiles;
+        e.x = pt.x / ScaleOf(w);
+        e.y = pt.y / ScaleOf(w);
+        if (e.files.n) Send(w, e);
+        return 0;
+    }
     case WM_CLOSE:
         e.type = EvClose;
         if (!Send(w, e)) DestroyWindow(hw);
@@ -744,6 +762,7 @@ namespace Wnd
         HWND hw = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW, NoteClass, title.c(), WS_POPUP, x, y, 10, 10, nullptr, nullptr, g_inst, w);
         if (!hw) { delete w; return nullptr; }
         w->dpi = GetDpiForWindow(hw);
+        DragAcceptFiles(hw, TRUE); // 拖图片进来
         return w;
     }
 
@@ -898,6 +917,75 @@ namespace Wnd
         return out;
     }
     bool ClipboardHasText() { return IsClipboardFormatAvailable(CF_UNICODETEXT) != FALSE; }
+
+    static UINT PngFormat()
+    {
+        static UINT f;
+        if (!f) f = RegisterClipboardFormatW(L"PNG");
+        return f;
+    }
+    bool ClipboardHasImage()
+    {
+        return IsClipboardFormatAvailable(PngFormat()) || IsClipboardFormatAvailable(CF_DIB) || IsClipboardFormatAvailable(CF_HDROP);
+    }
+    bool ClipboardImage(Bytes* out)
+    {
+        if (!OpenClipboard(nullptr)) return false;
+        HANDLE g;
+        Str file;
+        if ((g = GetClipboardData(PngFormat())) != nullptr)
+        {
+            // 浏览器、截图工具放的 PNG：原样拿
+            const void* d = GlobalLock(g);
+            if (d) out->Append(d, (int)GlobalSize(g));
+            GlobalUnlock(g);
+        }
+        else if ((g = GetClipboardData(CF_DIB)) != nullptr)
+        {
+            // 位图（Print Screen、QQ/微信截图）：转成 PNG
+            const void* d = GlobalLock(g);
+            if (d) Gfx::DibToPng(d, (int)GlobalSize(g), out);
+            GlobalUnlock(g);
+        }
+        else if ((g = GetClipboardData(CF_HDROP)) != nullptr)
+        {
+            // 资源管理器里复制的文件：取第一个
+            wchar_t buf[1024];
+            if (DragQueryFileW((HDROP)g, 0, buf, 1024) > 0) file = buf;
+        }
+        CloseClipboard();
+        if (file.n) ReadFileBytes(file.c(), out);
+        return out->n > 0;
+    }
+
+    bool PickImages(Window* owner, Vec<Str>& out)
+    {
+        const int N = 32768;
+        wchar_t* buf = (wchar_t*)MemAlloc(N * sizeof(wchar_t));
+        buf[0] = 0;
+        OPENFILENAMEW of = {};
+        of.lStructSize = sizeof(of);
+        of.hwndOwner = owner ? owner->hwnd : nullptr;
+        of.lpstrFilter = L"图片\0*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp\0所有文件\0*.*\0";
+        of.lpstrFile = buf;
+        of.nMaxFile = N;
+        of.lpstrTitle = L"添加图片";
+        of.Flags = OFN_EXPLORER | OFN_ALLOWMULTISELECT | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        if (GetOpenFileNameW(&of))
+        {
+            // 多选时：目录\0文件1\0文件2\0\0；单选时整条就是路径
+            Str dir = buf;
+            const wchar_t* p = buf + dir.n + 1;
+            if (!*p) out.Push(dir);
+            while (*p)
+            {
+                out.Push(PathJoin(dir, p));
+                p += WLen(p) + 1;
+            }
+        }
+        MemFree(buf);
+        return out.n > 0;
+    }
     bool PickColor(Window* owner, u32* rgb)
     {
         static COLORREF custom[16];

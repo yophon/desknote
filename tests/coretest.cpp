@@ -228,6 +228,32 @@ static Str NoteJson(const wchar_t* title, const wchar_t* const* texts, const boo
     return n.ContentJson();
 }
 
+static void TestImages()
+{
+    Check("图片文件名校验", ValidImageName(Str(L"0123456789abcdef.png")) && ValidImageName(Str(L"0123456789abcdef.webp")) &&
+                              !ValidImageName(Str(L"0123456789ABCDEF.png")) && !ValidImageName(Str(L"..\\..\\0123456789a.png")) &&
+                              !ValidImageName(Str(L"0123456789abcdef.exe")) && !ValidImageName(Str(L"0123456789abcde.png")) && !ValidImageName(Str()));
+    const unsigned char png[] = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3 };
+    const wchar_t* ext = ImageExtOf(png, sizeof(png));
+    Check("认图片格式", ext && Str(ext).Eq(L"png") && ImageExtOf("hello", 5) == nullptr);
+    Check("按内容起名（SHA-256 前 16 位）", ImageNameFor("abc", 3, L"png").Eq(L"ba7816bf8f01cfea.png"), ImageNameFor("abc", 3, L"png"));
+    NoteData* n = NoteData::FromContentJson(Str(L"{\"title\":\"T\",\"items\":[{\"text\":\"\",\"image\":\"0123456789abcdef.png\"},{\"text\":\"x\",\"image\":\"../evil.png\"},{\"text\":\"\"}]}"), Str(L"t"));
+    Check("只有图的条目留着、空条目丢掉、坏图名不认", n && n->items.n == 2 && n->items[0].image.Eq(L"0123456789abcdef.png") && n->items[1].image.Empty());
+    Check("图片写回 json", n && n->ContentJson().Find(L"\"image\": \"0123456789abcdef.png\"") >= 0, n ? n->ContentJson() : Str());
+    delete n;
+    Str saved = Store::SaveImage(png, sizeof(png));
+    Check("存进 images（按内容起名）", saved == ImageNameFor(png, sizeof(png), L"png") && FileExists(Store::ImagePath(saved).c()), saved);
+    Check("同一张再存一次名字一样", Store::SaveImage(png, sizeof(png)) == saved);
+    Check("不是图片不存", Store::SaveImage("hello", 5).Empty());
+    // 合并：两条都只有图（文字都是空的），按图认，不混成一条
+    Str base = Str(L"{\"title\":\"T\",\"items\":[{\"text\":\"\",\"image\":\"aaaaaaaaaaaaaaaa.png\"}]}");
+    Str local = Str(L"{\"title\":\"T\",\"items\":[{\"text\":\"\",\"image\":\"aaaaaaaaaaaaaaaa.png\"},{\"text\":\"\",\"image\":\"bbbbbbbbbbbbbbbb.png\"}]}");
+    Str remote = Str(L"{\"title\":\"T\",\"items\":[{\"text\":\"\",\"done\":true,\"image\":\"aaaaaaaaaaaaaaaa.png\"}]}");
+    NoteData* m = NoteData::FromContentJson(SyncMergeNote(base, local, remote, Str(L"t")), Str(L"t"));
+    Check("合并：只有图的条目按图认", m && m->items.n == 2 && m->items[0].done && m->items[1].image.Eq(L"bbbbbbbbbbbbbbbb.png"));
+    delete m;
+}
+
 static void TestMerge()
 {
     const wchar_t* ab[] = { L"A", L"B" };
@@ -258,6 +284,7 @@ int main(int argc, char** argv)
     TestRepeat();
     TestUpdate();
     TestMerge();
+    TestImages();
     if (g_fail) printf("FAILED %d\n", g_fail);
     else printf("ALL PASSED %d\n", g_pass);
     return g_fail ? 1 : 0;

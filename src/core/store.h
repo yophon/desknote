@@ -19,6 +19,7 @@ struct NoteItem
     Time remind = 0;
     bool reminded = false;
     int repeat = RepeatNone;          // 重复的提醒：到点后顺延到下一次（不变红）
+    Str image;                        // 图片：数据目录 images\ 里的文件名（内容 SHA-256 前 16 位 + 扩展名）；有图时文字可以为空
     JVal* ToJson() const;
     static bool From(JVal* v, NoteItem* out);
 };
@@ -79,13 +80,23 @@ struct Settings
     bool hardwareRender = false; // WPF 版的设置，原样保留
 };
 
+// 便签图片的文件名：16 位小写十六进制 + .png/.jpg/.gif/.webp/.bmp（同步来的名字也按这个校验，不会拼出别的路径）
+bool ValidImageName(const Str& name);
+// 按内容起名：SHA-256 前 16 位 + 扩展名（ext 不带点，小写）
+Str ImageNameFor(const void* d, int n, const wchar_t* ext);
+// 从文件头认图片格式，返回扩展名（png/jpg/gif/webp/bmp），认不出返回 nullptr
+const wchar_t* ImageExtOf(const void* d, int n);
+
 namespace Store
 {
-    extern Str Dir, NotesDir, TrashFile, SettingsFile, BackupsDir;
+    extern Str Dir, NotesDir, TrashFile, SettingsFile, BackupsDir, ImagesDir;
     const int KeepBackups = 14;
 
     void Init(const Str& dir);
     Str NotePath(const Str& id);
+    Str ImagePath(const Str& name);          // images\<name>（名字不合法返回空串）
+    // 把一张图存进 images\（按内容起名，已有就不再写），返回文件名；不是认得的图片格式返回空串
+    Str SaveImage(const void* d, int n);
     void LoadNotes(Vec<NoteData*>& out);
     void SaveNote(const NoteData* n);
     void DeleteNoteFile(const Str& id);

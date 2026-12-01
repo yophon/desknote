@@ -28,11 +28,12 @@ namespace Gfx
     void Touch() { lastUse = TickMs(); }
     void ReleaseAll()
     {
+        ReleaseImages();
         Rel(dw);
         Rel(d2d);
         HeapCompact(GetProcessHeap(), 0);
     }
-    void ReleaseIfIdle() { if ((d2d || dw) && TickMs() - lastUse > 3000) ReleaseAll(); }
+    void ReleaseIfIdle() { if ((d2d || dw || ImagesHeld()) && TickMs() - lastUse > 3000) ReleaseAll(); }
     D2D1_COLOR_F Color(u32 argb)
     {
         D2D1_COLOR_F c = { ((argb >> 16) & 255) / 255.f, ((argb >> 8) & 255) / 255.f, (argb & 255) / 255.f, (argb >> 24) / 255.f };

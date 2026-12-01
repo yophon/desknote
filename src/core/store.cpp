@@ -27,6 +27,7 @@ JVal* NoteItem::ToJson() const
 {
     JVal* o = JNewObj();
     o->SetStr(L"text", text)->SetBool(L"done", done);
+    if (image.n) o->SetStr(L"image", image);
     if (hasRemind)
     {
         o->SetStr(L"remind", FormatTime(remind, false))->SetBool(L"reminded", reminded);
@@ -62,6 +63,8 @@ bool NoteItem::From(JVal* v, NoteItem* out)
     if (v->t != JObj) return false;
     out->text = v->Str_(L"text", L"").Replace(L"\r\n", L"\n");
     out->done = v->Bool(L"done", false);
+    Str img = v->Str_(L"image", L"");
+    if (ValidImageName(img)) out->image = img;
     Time t;
     const Str* r = v->GetStr(L"remind");
     if (r && ParseTime(*r, &t))
@@ -73,6 +76,38 @@ bool NoteItem::From(JVal* v, NoteItem* out)
         out->repeat = rp.Eq(L"daily") ? RepeatDaily : rp.Eq(L"weekdays") ? RepeatWeekdays : rp.Eq(L"weekly") ? RepeatWeekly : RepeatNone;
     }
     return true;
+}
+
+// ---- 图片 ----
+bool ValidImageName(const Str& name)
+{
+    if (name.n < 20 || name.n > 21 || name.p[16] != L'.') return false;
+    for (int i = 0; i < 16; i++)
+    {
+        wchar_t c = name.p[i];
+        if (!((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f'))) return false;
+    }
+    Str ext = name.Sub(17);
+    return ext.Eq(L"png") || ext.Eq(L"jpg") || ext.Eq(L"gif") || ext.Eq(L"webp") || ext.Eq(L"bmp");
+}
+Str ImageNameFor(const void* d, int n, const wchar_t* ext)
+{
+    u8 h[32];
+    Sha256(d, n, h);
+    Str s = HexOf(h, 8);
+    s += L'.';
+    s += ext;
+    return s;
+}
+const wchar_t* ImageExtOf(const void* d, int n)
+{
+    const u8* b = (const u8*)d;
+    if (n >= 8 && b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G') return L"png";
+    if (n >= 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) return L"jpg";
+    if (n >= 6 && b[0] == 'G' && b[1] == 'I' && b[2] == 'F' && b[3] == '8') return L"gif";
+    if (n >= 12 && b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F' && b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P') return L"webp";
+    if (n >= 2 && b[0] == 'B' && b[1] == 'M') return L"bmp";
+    return nullptr;
 }
 
 // ---- 便签 ----
@@ -144,7 +179,7 @@ NoteData* NoteData::From(JVal* d, const Str& id)
         for (int i = 0; i < items->Count(); i++)
         {
             NoteItem it;
-            if (NoteItem::From(items->At(i), &it) && it.text.Trim().n) n->items.Push(Move(it));
+            if (NoteItem::From(items->At(i), &it) && (it.text.Trim().n || it.image.n)) n->items.Push(Move(it));
         }
     JVal* s = d->Get(L"style");
     if (s && s->t == JObj)
@@ -213,7 +248,7 @@ TrashEntry* TrashEntry::From(JVal* d)
 // ---- 文件读写 ----
 namespace Store
 {
-    Str Dir, NotesDir, TrashFile, SettingsFile, BackupsDir;
+    Str Dir, NotesDir, TrashFile, SettingsFile, BackupsDir, ImagesDir;
 
     struct Written { Str id, content; };
     static Vec<Written> lastWritten;  // 自己最后写进每个便签文件的内容，用来分辨外部修改
@@ -242,11 +277,28 @@ namespace Store
         TrashFile = PathJoin(dir, L"trash.json");
         SettingsFile = PathJoin(dir, L"settings.json");
         BackupsDir = PathJoin(dir, L"backups");
+        ImagesDir = PathJoin(dir, L"images");
         EnsureDir(NotesDir.c());
         g_logDir = dir;
     }
 
     Str NotePath(const Str& id) { return PathJoin(NotesDir, (id + L".json").c()); }
+    Str ImagePath(const Str& name) { return ValidImageName(name) ? PathJoin(ImagesDir, name.c()) : Str(); }
+
+    Str SaveImage(const void* d, int n)
+    {
+        const wchar_t* ext = ImageExtOf(d, n);
+        if (!ext || n <= 0) return Str();
+        Str name = ImageNameFor(d, n, ext);
+        Str path = ImagePath(name);
+        if (!FileExists(path.c()))
+        {
+            EnsureDir(ImagesDir.c());
+            Str tmp = path + L".tmp";
+            if (!WriteFileBytes(tmp.c(), d, n) || !ReplaceWithFile(path.c(), tmp.c())) { RemoveFile(tmp.c()); return Str(); }
+        }
+        return name;
+    }
 
     void LoadNotes(Vec<NoteData*>& out)
     {

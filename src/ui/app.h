@@ -23,7 +23,8 @@ struct UndoStep
     Vec<TrashEntry*> trashed;
 };
 
-struct RowInfo { int index; float top, bottom, textLeft, chipLeft; }; // chipLeft：提醒标签左边，0 = 没有
+// chipLeft：提醒标签左边，0 = 没有；imgLeft..imgBottom：条目里的图（imgRight = 0 没有图），和 top / bottom 一样含滚动
+struct RowInfo { int index; float top, bottom, textLeft, chipLeft, imgLeft, imgTop, imgRight, imgBottom; };
 
 struct NotePreview;
 
@@ -56,6 +57,10 @@ public:
     void Collapse();
     void OnRemindersFired();
     void AddItem(const Str& text);    // 末尾加一条（快速添加）
+    // 图片（gopan doc/39 八）：存进数据目录 images\ 后在末尾各加一条
+    void AddImageFiles(const Vec<Str>& files); // 拖进来、菜单里选的文件；不是图片的跳过
+    void PasteImage();                // 剪贴板里的截图 / 图片 / 复制的图片文件
+    void AddImageNames(const Vec<Str>& names);
     void Undo();
     void Redo();
     bool CanUndo() const { return undo.n > 0; }
@@ -84,6 +89,7 @@ public:
     void DebugHover(int row, int btn) { hover = true; hoverRow = row; hoverBtn = btn; Render(); }
     void OnMenuLive(int id, float v);
     void TestTypeItem(int index, const wchar_t* text);
+    float TestLastImageWidth() const { return rows.n ? rows[rows.n - 1].imgRight - rows[rows.n - 1].imgLeft : 0; } // 最后一条画出来的图多宽
     void TestBeginEdit(int index, const wchar_t* text);
     void TestMenuDelete(int index);
     void TestToggleDone(int index);

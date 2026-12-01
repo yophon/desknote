@@ -12,6 +12,7 @@ exe 没有代码签名，第一次从网上下载运行时 Windows 可能提示�
 ## 功能
 
 - 便签：双击新增或编辑，拖左边距排序，勾选框，撤销/重做（Ctrl+Z / Ctrl+Y），条目里的链接（Ctrl+单击打开），彩色 emoji
+- 图片：Ctrl+V 粘贴截图或复制的图片，把图片文件拖到便签上，或右键「添加图片…」；点图片用系统的看图程序打开，双击改说明文字
 - 提醒：条目右侧的提醒标签，到点弹系统通知并变红；可以每天 / 工作日 / 每周重复（到点后顺延到下一次）；程序没开着时错过的提醒下次打开补上
 - 外观：右键菜单「外观」里直接调背景/文字颜色、不透明度、字号、粗细、文字阴影，实时生效
 - 胶囊：折叠后贴边自动缩进，鼠标移上去滑出并显示预览卡片
@@ -19,7 +20,7 @@ exe 没有代码签名，第一次从网上下载运行时 Windows 可能提示�
 - 快速添加（默认 Ctrl+Alt+J）：弹出小输入框，回车就加到选定的便签（便签右键菜单里选）
 - 便签管理：所有便签一览、搜索，单独隐藏某张（只在这台电脑上）、定位、改设置
 - 回收站（不自动清理）、每日自动备份（保留 14 天）、开机自启（exe 挪位置后打开一次即自动修正）
-- 同步到 gopan（MCP 密钥；连着实时推送；两边同时改了同一张时按条目合并）
+- 同步到 gopan（MCP 密钥；连着实时推送；两边同时改了同一张时按条目合并；图片一起同步，密钥要有「上传文件」权限）。gopan 网页和安卓 App 里能看、改、新建便签
 - 界面跟随系统深浅色和强调色（Win11 样式）
 - 有新版时提醒（每天问一次 GitHub Releases，不会自动下载）
 
@@ -30,7 +31,7 @@ exe 没有代码签名，第一次从网上下载运行时 Windows 可能提示�
 
 - 构建：`build.cmd [输出路径]`，默认输出到仓库根目录的 `DeskNote.exe`。需要 VS 2022 Build Tools 的 C++ 工具和 Windows SDK
 - 运行要求：Windows 10 1903+ / Windows 11
-- 数据：`%APPDATA%\DeskNote`（`notes\<id>.json`、`trash.json`、`settings.json`、`sync.json`、`backups\`）
+- 数据：`%APPDATA%\DeskNote`（`notes\<id>.json`、`images\`、`trash.json`、`settings.json`、`sync.json`、`backups\`）
 
 ## 代码
 
@@ -54,7 +55,7 @@ C 风格 C++，不带 C 运行库（自己的内存、字符串、JSON），Dire
 | `src/ui/menu.*` | 主题和仿 Win11 的弹出菜单 |
 | `src/ui/dialogs.cpp` | 设置、回收站、设置提醒、便签管理 |
 | `src/ui/sync.cpp` | 同步调度：什么时候同步、同步完怎么改便签 |
-| `src/win/` | Windows 外壳：`app_win.cpp`（入口、托盘、通知、快捷键、开机自启、主循环）、`window_win.cpp`（窗口和输入）、`gfx_d2d.cpp`（Direct2D + DirectWrite）、`ui_win.cpp`（画布、系统主题）、`plat_win.cpp`（WinHTTP、DPAPI 等）、`crt_win.cpp`（替代 C 运行库）、`selftest.cpp` |
+| `src/win/` | Windows 外壳：`app_win.cpp`（入口、托盘、通知、快捷键、开机自启、主循环）、`window_win.cpp`（窗口和输入）、`gfx_d2d.cpp`（Direct2D + DirectWrite）、`image_win.cpp`（图片：WIC 解码缩放、剪贴板位图转 PNG）、`ui_win.cpp`（画布、系统主题）、`plat_win.cpp`（WinHTTP、DPAPI 等）、`crt_win.cpp`（替代 C 运行库）、`selftest.cpp` |
 | `src/posix/plat_posix.cpp` | 平台层的 macOS / Linux 实现（还没接 HTTP 和密钥保存） |
 
 ## 发布

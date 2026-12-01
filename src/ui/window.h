@@ -51,6 +51,7 @@ enum EvType
     EvImeStart,     // 输入法开始组字
     EvImeUpdate,    // 输入法：hasResult 时 imeResult 是上屏的字；hasComp 时 imeComp 是正在组的字、imeCursor 是组字里的光标
     EvImeEnd,       // 组字结束
+    EvDropFiles,    // 从资源管理器拖进来的文件（只有便签窗口收）：files 每行一个路径，x, y 是松手的位置
 };
 
 struct Event
@@ -67,6 +68,7 @@ struct Event
     bool hasResult = false, hasComp = false;
     Str imeResult, imeComp;
     int imeCursor = 0;
+    Str files;
 };
 
 // 窗口内容和事件由界面代码实现
@@ -181,7 +183,10 @@ namespace Wnd
     void ClipboardSet(const Str& text);
     Str ClipboardText();                      // 去掉了换行、Tab 以外的控制字符
     bool ClipboardHasText();
+    bool ClipboardHasImage();                 // 截图、复制的图片、复制的文件（文件是不是图片要读了才知道）
+    bool ClipboardImage(Bytes* out);          // 图片文件的内容：PNG 原样、位图转成 PNG、复制的第一个文件原样
     bool PickColor(Window* owner, u32* rgb);  // 0xRRGGBB；取消返回 false
+    bool PickImages(Window* owner, Vec<Str>& out); // 系统的打开文件对话框，可以多选；取消返回 false
 
     // ---- 原生输入框 ----
     enum { FieldCenter = 1, FieldPassword = 2, FieldNoIme = 4 };

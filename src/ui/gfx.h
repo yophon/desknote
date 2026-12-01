@@ -68,6 +68,10 @@ namespace Gfx
     struct LineInfo { int length, newlineLength; };
     void Lines(TextLayout* l, Vec<LineInfo>& out);
     void Clusters(TextLayout* l, Vec<int>& lengths); // 每个字形簇（emoji、组合字符算一个）占几个下标
+
+    // ---- 图片（便签里的图，gopan doc/39 八）----
+    bool ImageSize(const Str& path, int* w, int* h);              // 原始像素尺寸；文件不在、读不了返回 false
+    void DrawImage(Painter* p, const Str& path, RectF dst, float alpha); // 缩放画进 dst；解码结果按显示大小缓存
 }
 
 namespace Ui

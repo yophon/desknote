@@ -201,8 +201,15 @@ static JVal* JClone(const JVal* v)
     return c;
 }
 
-// 条目按文字认（条目没有 id）；重复的文字认第一条
-static Str ItemKey(const JVal* it) { return it && it->t == JObj ? it->Str_(L"text", L"") : JText(it); }
+// 条目按文字认（条目没有 id）；重复的文字认第一条。带图的条目文字可能为空，连图片文件名一起认
+static Str ItemKey(const JVal* it)
+{
+    if (!it || it->t != JObj) return JText(it);
+    Str k = it->Str_(L"text", L"");
+    Str img = it->Str_(L"image", L"");
+    if (img.n) { k.Ch(1); k += img; }
+    return k;
+}
 static int FindItem(const Vec<JVal*>& list, const Str& key)
 {
     for (int i = 0; i < list.n; i++) if (ItemKey(list[i]) == key) return i;
@@ -350,6 +357,213 @@ static bool ReadRemote(Mcp& c, const Str& path, Str* content, Str* sha)
     return true;
 }
 
+// ---------------------------------------------------------------------
+// 图片（gopan doc/39 八）：条目里 image 指的文件在本地 images\ 和远端 <文件夹>/images/ 之间补齐。
+// 名字由内容决定、内容不会变，所以没有冲突：哪边缺就从另一边拷过去。下载的按内容重算一遍名字，对不上就不要。
+// 上传要密钥有「上传」权限（files:upload），没有就记一句提示，下载照常。
+// ---------------------------------------------------------------------
+static const int MaxImageBytes = 20 * 1024 * 1024;
+
+static void CollectImages(const Str& json, Vec<Str>& out)
+{
+    JVal* j = JParse(json);
+    JVal* items = j && j->t == JObj ? j->Get(L"items") : nullptr;
+    if (items && items->t == JArr)
+        for (int i = 0; i < items->Count(); i++)
+        {
+            JVal* it = items->At(i);
+            if (!it || it->t != JObj) continue;
+            Str name = it->Str_(L"image", L"");
+            if (ValidImageName(name) && !out.Contains(name)) out.Push(name);
+        }
+    delete j;
+}
+
+struct GetBuf { Bytes data; bool tooBig = false; };
+static bool GetOnData(void* ctx, const char* d, int n)
+{
+    GetBuf* b = (GetBuf*)ctx;
+    if (b->data.n + n > MaxImageBytes) { b->tooBig = true; return false; }
+    b->data.Append(d, n);
+    return true;
+}
+static bool HttpGetBytes(const Str& url, Bytes* out)
+{
+    GetBuf b;
+    Plat::HttpReq q;
+    q.url = url;
+    q.ctx = &b;
+    q.onData = GetOnData;
+    q.readTimeoutMs = 60000;
+    int status = Plat::Http(q, nullptr);
+    if (status != 200 || b.tooBig) return false;
+    *out = Move(b.data);
+    return true;
+}
+static bool HttpPut(const Str& url, const void* d, int n)
+{
+    Plat::HttpReq q;
+    q.method = L"PUT";
+    q.url = url;
+    q.body = d;
+    q.bodyLen = n;
+    q.timeoutMs = 60000;
+    q.readTimeoutMs = 60000;
+    int status = Plat::Http(q, nullptr);
+    return status >= 200 && status < 300;
+}
+
+static bool DownloadImage(Mcp& c, const Str& nodeId, const Str& name)
+{
+    JVal* a = Args();
+    a->SetStr(L"node_id", nodeId); // prepare_download 只认节点 id（或 paths 数组）
+    JVal* r = c.Call(L"prepare_download", a);
+    if (!r) return false;
+    Str url = r->Str_(L"url", L"");
+    delete r;
+    Bytes data;
+    if (!url.n || !HttpGetBytes(url, &data)) return false;
+    const wchar_t* ext = ImageExtOf(data.p, data.n);
+    // 名字是内容决定的：重算一遍，对不上（传坏了、被换了）就不要
+    if (!ext || ImageNameFor(data.p, data.n, ext) != name) return false;
+    return Store::SaveImage(data.p, data.n) == name;
+}
+
+// 传一张；*forbidden：密钥没有上传权限
+static bool UploadImageData(Mcp& c, const Str& dir, const Str& name, const Bytes& data, bool* forbidden)
+{
+    u8 h[32];
+    Sha256(data.p, data.n, h);
+    Str ext = name.Sub(17);
+    Str mime = ext.Eq(L"jpg") ? Str(L"image/jpeg") : L"image/" + ext;
+    JVal* a = Args();
+    a->SetStr(L"parent_path", dir)->SetStr(L"name", name)->SetNum(L"size", data.n)->SetStr(L"content_type", mime)->SetStr(L"sha256", HexOf(h, 32));
+    JVal* r = c.Call(L"prepare_upload", a);
+    if (!r)
+    {
+        if (c.errCode.Eq(L"FORBIDDEN") || c.errCode.Eq(L"UNAUTHORIZED")) *forbidden = true;
+        return false;
+    }
+    Str status = r->Str_(L"status", L"");
+    Str id = r->Str_(L"upload_id", L"");
+    if (status.Eq(L"ready")) { delete r; return true; } // 秒传：服务器上已经有这份内容
+    bool ok = id.n > 0;
+    Str put = r->Str_(L"put_url", L"");
+    if (ok && put.n) ok = HttpPut(put, data.p, data.n);
+    else if (ok)
+    {
+        int partSize = (int)r->Num(L"part_size", 0);
+        JVal* parts = r->Get(L"part_urls");
+        int total = (int)r->Num(L"total_parts", 0);
+        ok = partSize > 0 && parts && parts->t == JArr && parts->Count() >= total;
+        for (int i = 0; ok && i < parts->Count(); i++)
+        {
+            JVal* pu = parts->At(i);
+            int no = (int)pu->Num(L"part_number", 0);
+            int from = (no - 1) * partSize;
+            if (no < 1 || from >= data.n) { ok = false; break; }
+            ok = HttpPut(pu->Str_(L"url", L""), data.p + from, Min(partSize, data.n - from));
+        }
+    }
+    delete r;
+    if (!ok)
+    {
+        if (id.n) { JVal* ab = Args(); ab->SetStr(L"upload_id", id); delete c.Call(L"abort_upload", ab); }
+        return false;
+    }
+    JVal* ca = Args();
+    ca->SetStr(L"upload_id", id);
+    JVal* cr = c.Call(L"complete_upload", ca);
+    if (!cr) return false;
+    delete cr;
+    // 服务器在后台校验、落盘：等它好（每次最多 25 秒）
+    for (int i = 0; i < 4; i++)
+    {
+        JVal* wa = Args();
+        wa->SetStr(L"upload_id", id);
+        JVal* wr = c.Call(L"wait_upload", wa);
+        if (!wr) return false;
+        Str st = wr->Str_(L"status", L"");
+        delete wr;
+        if (st.Eq(L"ready")) return true;
+        if (st.Eq(L"failed") || st.Eq(L"aborted")) return false;
+    }
+    return false;
+}
+
+static bool UploadImage(Mcp& c, const Str& dir, const Str& name, bool* forbidden)
+{
+    Bytes data;
+    if (!ReadFileBytes(Store::ImagePath(name).c(), &data) || data.n <= 0 || data.n > MaxImageBytes) return false;
+    return UploadImageData(c, dir, name, data, forbidden);
+}
+
+static void SyncImages(Mcp& c, Plan* p)
+{
+    Vec<Str> wanted;
+    for (int i = 0; i < p->snapshot.n; i++) CollectImages(p->snapshot[i].content, wanted);
+    for (int i = 0; i < p->pulls.n; i++) CollectImages(p->pulls[i].content, wanted);
+    if (!wanted.n) return;
+    Str dir = (p->folder.Eq(L"/") ? Str() : p->folder) + L"/images";
+    // 远端已有的（名字和节点 id 一一对应）
+    Vec<Str> remote, remoteIds;
+    bool listed = true;
+    Str cursor;
+    do
+    {
+        JVal* a = Args();
+        a->SetStr(L"path", dir);
+        if (cursor.n) a->SetStr(L"cursor", cursor);
+        JVal* r = c.Call(L"list_files", a);
+        if (!r) { listed = c.errCode.Eq(L"NOT_FOUND"); break; } // 还没有 images 文件夹：都要传
+        JVal* items = r->Get(L"items");
+        if (items && items->t == JArr)
+            for (int i = 0; i < items->Count(); i++)
+            {
+                JVal* it = items->At(i);
+                if (it->Str_(L"kind", L"").Eq(L"file")) { remote.Push(it->Str_(L"name", L"")); remoteIds.Push(it->Str_(L"id", L"")); }
+            }
+        cursor = r->Str_(L"next_cursor", L"");
+        delete r;
+    } while (cursor.n);
+    if (!listed) { p->imageWarn = L"图片没同步：" + c.errMsg; return; }
+
+    bool dirReady = false, forbidden = false;
+    int failedUp = 0, failedDown = 0;
+    for (int i = 0; i < wanted.n; i++)
+    {
+        const Str& name = wanted[i];
+        bool local = FileExists(Store::ImagePath(name).c());
+        int ri = remote.IndexOf(name);
+        bool there = ri >= 0;
+        if (!local && there)
+        {
+            if (DownloadImage(c, remoteIds[ri], name)) p->imagesDown++;
+            else failedDown++;
+        }
+        else if (local && !there && !forbidden)
+        {
+            if (!dirReady)
+            {
+                JVal* a = Args();
+                a->SetStr(L"path", dir);
+                JVal* r = c.Call(L"create_directories", a);
+                if (!r) { failedUp++; continue; }
+                delete r;
+                dirReady = true;
+            }
+            if (UploadImage(c, dir, name, &forbidden)) p->imagesUp++;
+            else if (!forbidden) failedUp++;
+        }
+    }
+    if (forbidden) p->imageWarn = L"图片没传上去：密钥没有「上传文件」权限，到 gopan「Agent 接入」里给它勾上";
+    else if (failedUp || failedDown)
+    {
+        p->imageWarn = L"有 ";
+        p->imageWarn.Int(failedUp + failedDown).Append(L" 张图片没同步上，下次再试");
+    }
+}
+
 void SyncCompute(Plan* p)
 {
     Mcp c;
@@ -489,6 +703,7 @@ void SyncCompute(Plan* p)
         p->conflicts++;
         p->SetState(id, Sha256Hex(Rc), sha, Rc);
     }
+    SyncImages(c, p);
 #undef FAIL
 }
 
@@ -577,6 +792,24 @@ void SyncLiveRestart(const Str& server, const Str& key, bool configured, void (*
     a->key = key;
     a->gen = gen;
     if (!Plat::StartThread(LiveThread, a)) delete a;
+}
+
+// 自测用：像网页、App 那样往远端传一张图（按内容起名），返回文件名；失败返回空串
+Str SyncTestPutImage(const Str& server, const Str& key, const Str& dir, const void* d, int n)
+{
+    Mcp c;
+    c.server = server;
+    c.key = key;
+    const wchar_t* ext = ImageExtOf(d, n);
+    if (!ext) return Str();
+    Str name = ImageNameFor(d, n, ext);
+    JVal* a = Args();
+    a->SetStr(L"path", dir);
+    delete c.Call(L"create_directories", a);
+    Bytes data;
+    data.Append(d, n);
+    bool forbidden = false;
+    return UploadImageData(c, dir, name, data, &forbidden) ? name : Str();
 }
 
 // 自测用：直接调一个 MCP 工具

@@ -166,13 +166,26 @@ void SyncOnDone(Syncer* s, void* plan)
         if (p->deletedN) { Str t(L"删除 "); t.Int(p->deletedN); parts.Push(t); }
         if (p->merged) { Str t(L"合并 "); t.Int(p->merged); parts.Push(t); }
         if (p->conflicts) { Str t(L"冲突 "); t.Int(p->conflicts).Append(L"（已另存副本）"); parts.Push(t); }
+        if (p->imagesUp) { Str t(L"传图片 "); t.Int(p->imagesUp); parts.Push(t); }
+        if (p->imagesDown) { Str t(L"下图片 "); t.Int(p->imagesDown); parts.Push(t); }
         if (parts.n)
         {
             msg += L"：";
             for (int i = 0; i < parts.n; i++) { if (i) msg += L"，"; msg += parts[i]; }
         }
         else msg += L"，没有变化";
+        // 图片没同步上不算失败（便签内容已经同步好了），但要让人看到原因
+        if (p->imageWarn.n) msg += L"。" + p->imageWarn;
         s->SetStatus(msg, false);
+        // 下载了图片：带图的便签重画（之前画的是占位框）
+        if (p->imagesDown)
+            for (int i = 0; i < g_app->notes.n; i++)
+            {
+                NoteWin* w = g_app->notes[i];
+                if (w->deleted) continue;
+                for (int k = 0; k < w->d->items.n; k++)
+                    if (w->d->items[k].image.n) { w->Render(); break; }
+            }
     }
     delete p;
     if (s->again) { s->again = false; SyncTouch(s); s->debounceAt = TickMs() + 500; }

@@ -82,18 +82,59 @@ static Str ItemDisplay(const NoteItem& it, int* tagStart)
 }
 
 // withTag：把提醒时间接在文字后面（悬停预览用；便签本身画成右侧的标签）
-static TextLayout* ItemLayout(const NoteData* d, const NoteItem& it, NoteFont f, float width, bool withTag)
+// imgTag：带图的条目前面加「[图片]」（悬停预览里不画图）
+static TextLayout* ItemLayout(const NoteData* d, const NoteItem& it, NoteFont f, float width, bool withTag, bool imgTag = false)
 {
     int tag = -1;
     Str s = withTag ? ItemDisplay(it, &tag) : it.text;
+    int pre = 0;
+    if (imgTag && it.image.n)
+    {
+        Str p(it.text.n ? L"[图片] " : L"[图片]");
+        pre = p.n;
+        s = p + s;
+        if (tag >= 0) tag += pre;
+    }
     TextLayout* l = MakeLayout(s, f, width, LineH(d));
     if (!l) return nullptr;
     Vec<LinkSpan> links;
     FindLinks(it.text, links);
-    for (int i = 0; i < links.n; i++) Gfx::SetUnderline(l, links[i].start, links[i].len);
-    if (d->checkboxes && it.done) Gfx::SetStrike(l, 0, it.text.n);
+    for (int i = 0; i < links.n; i++) Gfx::SetUnderline(l, pre + links[i].start, links[i].len);
+    if (d->checkboxes && it.done) Gfx::SetStrike(l, 0, pre + it.text.n);
     if (tag >= 0) Gfx::SetSize(l, tag, s.n - tag, R1((float)d->fontSize * 0.85f));
     return l;
+}
+
+// ---- 条目里的图（gopan doc/39 八）----
+static float ImgMaxH(const NoteData* d) { return R0((float)d->fontSize * 8); }
+static float ImgGap(const NoteData* d) { return R0((float)d->fontSize * 0.35f); }
+// 图显示多大：按比例缩到 maxW × 最大高度以内，不放大；文件还没同步下来（ready = false）时是一个占位框
+static void ImageBox(const NoteData* d, const NoteItem& it, float maxW, float* w, float* h, bool* ready)
+{
+    int iw = 0, ih = 0;
+    *ready = Gfx::ImageSize(Store::ImagePath(it.image), &iw, &ih);
+    if (!*ready)
+    {
+        *w = Max(40.f, Min(maxW, R0((float)d->fontSize * 9)));
+        *h = R0(LineH(d) * 1.6f);
+        return;
+    }
+    float s = Min(1.f, Min(Max(maxW, 1.f) / iw, ImgMaxH(d) / ih));
+    *w = Max(1.f, R0(iw * s));
+    *h = Max(1.f, R0(ih * s));
+}
+static void DrawItemImage(Painter* rt, const NoteData* d, const NoteItem& it, RectF r, bool ready, float alpha)
+{
+    if (ready)
+    {
+        Gfx::DrawImage(rt, Store::ImagePath(it.image), r, alpha);
+        Ui::Stroke(rt, r, 3, Argb(d->textColor, 0.14f * alpha), 1);
+        return;
+    }
+    Ui::Fill(rt, r, 4, Argb(d->textColor, 0.08f * alpha));
+    Ui::Stroke(rt, r, 4, Argb(d->textColor, 0.22f * alpha), 1);
+    Ui::Text(rt, Str(L"图片同步中…"), RectF(r.left + 6, r.top, r.right - 6, r.bottom), Min(12.f, (float)d->fontSize * 0.8f), 400,
+             Argb(d->textColor, 0.55f * alpha), Ui::Center);
 }
 
 // 文字（可选阴影）
@@ -334,11 +375,22 @@ void NoteWin::Render()
             bool dimmed = real && d->checkboxes && it->done;
             TextLayout* l = nullptr;
             float h;
+            // 只有图、没有文字的条目：图顶着这一行画；有文字的画在文字下面
+            bool imgOnly = real && it->image.n && it->text.Empty() && !editingRow;
             if (editingRow) h = EditMeasure(avail, lineH);
+            else if (imgOnly) h = 0;
             else
             {
                 l = ItemLayout(d, *it, fb, ItemTextWidth(d, *it, avail), false);
                 h = Max(lineH, LayoutHeight(l));
+            }
+            float textH = h, imgW = 0, imgH = 0, imgY = 0;
+            bool imgReady = false;
+            if (real && it->image.n)
+            {
+                ImageBox(d, *it, imgOnly ? ItemTextWidth(d, *it, avail) : avail, &imgW, &imgH, &imgReady);
+                imgY = imgOnly ? y : y + h + ImgGap(d);
+                h = imgOnly ? Max(lineH, imgH) : h + ImgGap(d) + imgH;
             }
             // 悬停 / 拖动中的行：淡色底 + 左边距里的拖动手柄
             bool rowHot = real && !editingRow && (i == dragIndex || (showUi && hoverRow == i));
@@ -356,19 +408,21 @@ void NoteWin::Render()
                 float size = CheckSize(d);
                 DrawCheck(rt, d, left, y + (lineH - size) / 2, size, real && it->done && !editingRow, rowHot, rowAlpha);
             }
-            if (editingRow) DrawEditor(rt, textX, y, avail, h, false);
+            if (editingRow) DrawEditor(rt, textX, y, avail, textH, false);
             float chipLeft = 0;
             if (l)
             {
                 DrawLayout(rt, textX, y, l, Argb(d->textColor, (dimmed ? 0.45f : 1.f) * rowAlpha), d->shadow && !dimmed);
                 Gfx::Free(l);
-                if (it->hasRemind)
-                {
-                    chipLeft = right - ChipWidth(d, *it);
-                    DrawChip(rt, d, *it, chipLeft, y + (lineH - ChipH(d)) / 2, rowAlpha * (dimmed ? 0.5f : 1.f));
-                }
             }
-            RowInfo ri = { i, y + scrollY, y + scrollY + h, textX, chipLeft };
+            if (real && !editingRow && it->hasRemind)
+            {
+                chipLeft = right - ChipWidth(d, *it);
+                DrawChip(rt, d, *it, chipLeft, y + (lineH - ChipH(d)) / 2, rowAlpha * (dimmed ? 0.5f : 1.f));
+            }
+            if (imgW > 0) DrawItemImage(rt, d, *it, RectF(textX, imgY, textX + imgW, imgY + imgH), imgReady, (dimmed ? 0.45f : 1.f) * rowAlpha);
+            RowInfo ri = { i, y + scrollY, y + scrollY + h, textX, chipLeft,
+                           imgW > 0 ? textX : 0, imgY + scrollY, imgW > 0 ? textX + imgW : 0, imgY + scrollY + imgH };
             rows.Push(ri);
             y += h + gap;
         }
@@ -885,6 +939,7 @@ void NoteWin::EditPaste()
 {
     Str s = Wnd::ClipboardText();
     if (s.n) EditInsert(s, 0);
+    else if (Wnd::ClipboardHasImage()) PasteImage(); // 剪贴板里只有图：结束这一条，图另起一条
 }
 
 void NoteWin::EditSelectWord(int pos)
@@ -1087,6 +1142,7 @@ void NoteWin::CommitEdit(bool save)
         else if (idx < d->items.n)
         {
             if (text.Trim().n) d->items[idx].text = text;
+            else if (d->items[idx].image.n) d->items[idx].text = Str(); // 带图的条目：只是去掉说明文字
             else TrashItemAt(idx); // 清空文字 = 删除，进回收站
         }
         else if (text.Trim().n)
@@ -1214,6 +1270,14 @@ void NoteWin::OnLButtonDown(float xd, float yd, bool dbl, int mods)
                 EndChange();
                 Save();
                 Render();
+                return;
+            }
+            // 点图片：用系统的看图程序打开（双击还是改说明文字）
+            float yc = yd + scrollY;
+            if (!dbl && row->imgRight > 0 && xd >= row->imgLeft && xd < row->imgRight && yc >= row->imgTop && yc < row->imgBottom)
+            {
+                Str path = Store::ImagePath(d->items[idx].image);
+                if (FileExists(path.c())) Wnd::OpenUrl(path);
                 return;
             }
         }
@@ -1528,7 +1592,7 @@ void NoteWin::RenderPreview()
         const NoteItem& it = d->items[i];
         float chip = ChipWidth(d, it);
         float avail = maxW - 2 * padX - markW - (chip > 0 ? chip + 8 : 0);
-        TextLayout* l = ItemLayout(d, it, fb, avail, false);
+        TextLayout* l = ItemLayout(d, it, fb, avail, false, true);
         contentW = Max(contentW, Min(LayoutWidth(l), avail) + markW + (chip > 0 ? chip + 8 : 0));
         ls.Push(l);
         h += Max(lineH, LayoutHeight(l)) + gap;
@@ -1607,6 +1671,7 @@ enum
     CmdUndo = 1, CmdRedo, CmdUp, CmdDown, CmdDelete, CmdRemind, CmdUnremind, CmdAdd, CmdClearDone,
     CmdFold, CmdChecks, CmdModeDesktop, CmdModeTopmost, CmdModeNormal, CmdShadow, CmdOpacity, CmdFontSize,
     CmdNewNote, CmdDeleteNote, CmdTrash, CmdSettings, CmdExit, CmdHide, CmdManage, CmdRename, CmdShow, CmdLocate, CmdQuickTarget,
+    CmdAddImage, CmdPasteImage, CmdOpenImage,
     CmdWeight = 100, CmdTextColor = 200, CmdTextColorCustom = 220, CmdBgColor = 300, CmdBgColorCustom = 320
 };
 static const u32 TextColors[] = { DefaultTextColor, 0xF5F5F5, 0x222222, 0xF2C94C, 0xF08A3C, 0xE55B5B, 0x6CC27A, 0x5BA8E5 };
@@ -1709,7 +1774,8 @@ void NoteWin::OnContextMenu(int sx, int sy)
     {
         const NoteItem& it = d->items[target];
         Str t = it.text.Replace(L"\r", L"").Replace(L"\n", L" ").Trim();
-        m.Header(t.n ? t : Str(L"（空白条目）"));
+        m.Header(t.n ? t : Str(it.image.n ? L"[图片]" : L"（空白条目）"));
+        if (it.image.n) m.Item(CmdOpenImage, L"打开图片", 0xEB9F);
         m.Item(CmdRemind, it.hasRemind ? L"修改提醒…" : L"设置提醒…", 0xEA8F);
         if (it.hasRemind) m.Item(CmdUnremind, L"取消提醒", 0xE7ED);
         if (target > 0) m.Item(CmdUp, L"上移", 0xE74A);
@@ -1718,6 +1784,8 @@ void NoteWin::OnContextMenu(int sx, int sy)
         m.Sep();
     }
     m.Item(CmdAdd, L"新增一条", 0xE710);
+    m.Item(CmdAddImage, L"添加图片…", 0xEB9F);
+    if (Wnd::ClipboardHasImage()) m.Item(CmdPasteImage, L"粘贴图片", 0xE77F, L"Ctrl+V");
     bool anyDone = false;
     for (int i = 0; i < d->items.n; i++) if (d->items[i].done) anyDone = true;
     if (d->checkboxes && anyDone) m.Item(CmdClearDone, L"清除已完成", 0xE9D5);
@@ -1783,6 +1851,21 @@ void NoteWin::RunCommand(int cmd, int target)
     case CmdSettings: g_app->ShowSettings(); return;
     case CmdExit: g_app->Exit(); return;
     case CmdAdd: Expand(); BeginEdit(d->items.n); return;
+    case CmdAddImage:
+    {
+        Vec<Str> files;
+        if (Wnd::PickImages(win, files)) { Expand(); AddImageFiles(files); }
+        SendToBottom();
+        return;
+    }
+    case CmdPasteImage: Expand(); PasteImage(); return;
+    case CmdOpenImage:
+        if (onItem)
+        {
+            Str path = Store::ImagePath(d->items[target].image);
+            if (FileExists(path.c())) Wnd::OpenUrl(path);
+        }
+        return;
     case CmdRemind: if (onItem) EditReminder(target); return;
     case CmdFold: if (d->collapsed) Expand(); else Collapse(); return;
     case CmdTextColorCustom: PickColor(false); return;
@@ -1834,7 +1917,7 @@ void NoteWin::EditReminder(int index)
     NoteItem cur = d->items[index];
     Time t;
     int rep = cur.hasRemind ? cur.repeat : RepeatNone;
-    int r = ReminderDialog(Wnd::Native(win), cur.text, cur.hasRemind, cur.remind, &rep, &t);
+    int r = ReminderDialog(Wnd::Native(win), cur.text.n || !cur.image.n ? cur.text : Str(L"[图片]"), cur.hasRemind, cur.remind, &rep, &t);
     if (!r) { SendToBottom(); return; }
     if (index >= d->items.n || d->items[index].text != cur.text) return; // 对话框开着时条目被别处改了
     BeginChange();
@@ -1858,6 +1941,54 @@ void NoteWin::AddItem(const Str& text)
     EndChange();
     Save();
     Render();
+}
+
+// ---- 图片（gopan doc/39 八）：粘贴的截图、拖进来 / 选的文件都存进数据目录 images\（按内容起名），再各加一条 ----
+static const int MaxImageBytes = 20 * 1024 * 1024;
+
+void NoteWin::AddImageNames(const Vec<Str>& names)
+{
+    if (!names.n) return;
+    CommitEdit(true);
+    BeginChange();
+    for (int i = 0; i < names.n; i++)
+    {
+        NoteItem it;
+        it.image = names[i];
+        d->items.Push(it);
+    }
+    EndChange();
+    Save();
+    Render();
+    // 滚到最下面，看得到刚加的
+    float H;
+    Wnd::ClientSize(win, nullptr, &H);
+    float maxScroll = Max(0.f, contentHeight - (H - PadTop - PadBottom));
+    if (maxScroll > scrollY) { scrollY = maxScroll; Render(); }
+}
+
+void NoteWin::AddImageFiles(const Vec<Str>& files)
+{
+    Vec<Str> names;
+    for (int i = 0; i < files.n; i++)
+    {
+        Bytes b;
+        if (!ReadFileBytes(files[i].c(), &b) || b.n <= 0 || b.n > MaxImageBytes) continue;
+        Str name = Store::SaveImage(b.p, b.n); // 不是认得的图片格式返回空串，跳过
+        if (name.n) names.Push(name);
+    }
+    AddImageNames(names);
+}
+
+void NoteWin::PasteImage()
+{
+    Bytes b;
+    if (!Wnd::ClipboardImage(&b) || b.n > MaxImageBytes) return;
+    Str name = Store::SaveImage(b.p, b.n);
+    if (!name.n) return;
+    Vec<Str> names;
+    names.Push(name);
+    AddImageNames(names);
 }
 
 void NoteWin::OnRemindersFired()
@@ -1891,6 +2022,7 @@ int NoteWin::CursorAt(Window*, float xd, float yd)
             if (row && xd < PadX) cur = CursorMove;
             else if (row && d->checkboxes && xd >= PadX && xd < PadX + CheckColW(d)) cur = CursorHand;
             else if (ri && ri->chipLeft > 0 && xd >= ri->chipLeft && yd + scrollY < ri->top + LineH(d)) cur = CursorHand;
+            else if (ri && ri->imgRight > 0 && xd >= ri->imgLeft && xd < ri->imgRight && yd + scrollY >= ri->imgTop && yd + scrollY < ri->imgBottom) cur = CursorHand;
         }
         }
     }
@@ -2019,7 +2151,23 @@ bool NoteWin::OnEvent(Window* w, const Event& e)
         bool ctrl = (e.mods & ModCtrl) != 0, shift = (e.mods & ModShift) != 0;
         if (ctrl && e.key == 'Z' && !shift) { Undo(); return true; }
         if (ctrl && (e.key == 'Y' || (e.key == 'Z' && shift))) { Redo(); return true; }
+        if (ctrl && e.key == 'V' && !shift && Wnd::ClipboardHasImage()) { PasteImage(); return true; }
         return false;
+    }
+    case EvDropFiles:
+    {
+        Vec<Str> files;
+        int start = 0;
+        for (int i = 0; i <= e.files.n; i++)
+            if (i == e.files.n || e.files.p[i] == L'\n')
+            {
+                if (i > start) files.Push(e.files.Sub(start, i - start));
+                start = i + 1;
+            }
+        if (d->collapsed) Expand();
+        AddImageFiles(files);
+        SendToBottom();
+        return true;
     }
     case EvActivate:
         if (!e.button)

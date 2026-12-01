@@ -43,6 +43,9 @@ struct Plan
     Vec<Str> localDeletes;          // 远端删了：本地移进回收站
     Vec<KnownNote> newState;
     int pushed = 0, pulled = 0, deletedN = 0, conflicts = 0, merged = 0;
+    // 图片（gopan doc/39 八）：本地 images\ 和远端 <文件夹>/images/ 互相补齐；出错不算同步失败，只记 imageWarn
+    int imagesUp = 0, imagesDown = 0;
+    Str imageWarn;
 
     const Str* Local(const Str& id) const { for (int i = 0; i < snapshot.n; i++) if (snapshot[i].id == id) return &snapshot[i].content; return nullptr; }
     const KnownNote* Known(const Str& id) const { for (int i = 0; i < known.n; i++) if (known[i].id == id) return &known[i]; return nullptr; }
@@ -64,3 +67,4 @@ void SyncLiveRestart(const Str& server, const Str& key, bool configured, void (*
 bool SyncLiveConnected();
 
 JVal* SyncTestCall(const Str& server, const Str& key, const wchar_t* tool, JVal* args); // 自测用：直接调一个 MCP 工具
+Str SyncTestPutImage(const Str& server, const Str& key, const Str& dir, const void* d, int n); // 自测用：往远端传一张图

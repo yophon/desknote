@@ -6,6 +6,7 @@
 #include <psapi.h>
 
 JVal* SyncTestCall(const Str& server, const Str& key, const wchar_t* tool, JVal* args);
+Str SyncTestPutImage(const Str& server, const Str& key, const Str& dir, const void* d, int n);
 HANDLE AppWatchHandle();
 void AppWatchSignaled();
 
@@ -99,6 +100,30 @@ static bool HasItem(NoteData* d, const wchar_t* t)
 }
 
 static Str Num(int v) { Str s; s.Int(v); return s; }
+
+// 两张 24×16 的纯色 PNG（蓝、橙）：便签图片的测试（gopan doc/39 八）
+static const unsigned char TestPng1[] = { 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x10, 0x08, 0x02, 0x00, 0x00, 0x00, 0x83, 0x46, 0x28, 0xc2, 0x00, 0x00, 0x00, 0x1a, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x88, 0x5e, 0xf1, 0x94, 0x2a, 0x88, 0x61, 0xd4, 0xa0, 0x51, 0x83, 0x46, 0x0d, 0x1a, 0x35, 0x88, 0x32, 0x04, 0x00, 0x77, 0x5b, 0xdc, 0x1f, 0x8c, 0x59, 0x8c, 0xa7, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82 };
+static const unsigned char TestPng2[] = { 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x10, 0x08, 0x02, 0x00, 0x00, 0x00, 0x83, 0x46, 0x28, 0xc2, 0x00, 0x00, 0x00, 0x1a, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0xf8, 0xd0, 0x65, 0x43, 0x15, 0xc4, 0x30, 0x6a, 0xd0, 0xa8, 0x41, 0xa3, 0x06, 0x8d, 0x1a, 0x44, 0x19, 0x02, 0x00, 0x32, 0x74, 0x91, 0x1f, 0x77, 0xe6, 0xee, 0xc3, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82 };
+
+static bool HasImage(NoteData* d, const Str& name)
+{
+    for (int i = 0; i < d->items.n; i++) if (d->items[i].image == name) return true;
+    return false;
+}
+
+static Vec<Str> RemoteImages(const Str& server, const Str& key)
+{
+    Vec<Str> names;
+    JVal* a = JNewObj();
+    a->SetStr(L"path", Str(L"/DeskNote/images"));
+    JVal* r = SyncTestCall(server, key, L"list_files", a);
+    JVal* items = r ? r->Get(L"items") : nullptr;
+    if (items) for (int i = 0; i < items->Count(); i++) names.Push(items->At(i)->Str_(L"name", L""));
+    delete r;
+    return names;
+}
+
+static Str g_remoteImage; // remoteEdit 的回调不能捕获变量
 
 static Vec<Str> RemoteNames(const Str& server, const Str& key)
 {
@@ -242,6 +267,35 @@ static void SyncTests(const Str& server, const Str& key)
     int both = 0;
     for (int i = 0; i < a->d->items.n; i++) if (a->d->items[i].text.Eq(L"两边都加的")) both++;
     Check(L"内容一样只是排版不同：不重复、不另存副本", both == 1 && findCopy() == nullptr, Num(both));
+
+    // 图片（gopan doc/39 八）：本地加的图传上去；网页 / App 加了带图的条目，图下载下来
+    WaitUntil(idle, 10000);
+    {
+        Str f = PathJoin(Store::Dir, L"拖进来的.png");
+        WriteFileBytes(f.c(), TestPng1, sizeof(TestPng1));
+        Vec<Str> files;
+        files.Push(f);
+        a->AddImageFiles(files);
+        Str n1 = a->d->items.n ? a->d->items.Last().image : Str();
+        Check(L"图片：拖进来的文件加成一条", ValidImageName(n1) && a->d->items.Last().text.Empty(), n1);
+        Check(L"图片：存进数据目录 images", FileExists(Store::ImagePath(n1).c()));
+        Check(L"图片：画出来了（有图片区域）", a->TestLastImageWidth() > 0);
+        WaitUntil([&]() { return RemoteImages(server, key).Contains(n1); }, 20000);
+        Check(L"图片：本地加的图传到远端 images 文件夹", RemoteImages(server, key).Contains(n1));
+        WaitUntil([&]() { return RemoteRead(server, key, path, nullptr).Find(n1.c()) >= 0; }, 15000);
+        Check(L"图片：只有图的条目同步上去不丢", RemoteRead(server, key, path, nullptr).Find(n1.c()) >= 0);
+        WaitUntil(idle, 10000);
+
+        g_remoteImage = SyncTestPutImage(server, key, Str(L"/DeskNote/images"), TestPng2, sizeof(TestPng2));
+        Check(L"图片：（模拟网页）往远端传了一张", g_remoteImage.n > 0);
+        remoteEdit([](NoteData* o) { NoteItem ri; ri.image = g_remoteImage; ri.text = L"网页加的图"; o->items.Push(ri); });
+        SyncNow(app->sync);
+        WaitUntil([&]() { return HasImage(a->d, g_remoteImage) && FileExists(Store::ImagePath(g_remoteImage).c()); }, 20000);
+        Check(L"图片：远端加的带图条目拉下来、图下载到本地", HasImage(a->d, g_remoteImage) && FileExists(Store::ImagePath(g_remoteImage).c()));
+        Check(L"图片：同步没有报错", !SyncFailed(app->sync) && SyncStatus(app->sync).Find(L"没同步") < 0, SyncStatus(app->sync));
+        WaitUntil(idle, 10000);
+        RemoveFile(f.c());
+    }
 
     // 删除测试用的便签（原来用冲突副本，现在不生成副本了）
     app->CreateNoteFromContent(a->d->ContentJson(), L"（删除测试）");
