@@ -62,7 +62,7 @@ C 风格 C++，不带 C 运行库（自己的内存、字符串、JSON），Dire
 
 ## 发布
 
-改 `src/core/version.h` 的 `APP_VERSION`，提交后打同名标签（如 `v2.1.0`）推上去：`.github/workflows/release.yml` 会编译、跑回归测试，再把 `DeskNote.exe` 发到 Releases。
+改 `src/core/version.h` 里的三个版本号（`APP_VERSION_MAJOR` / `MINOR` / `PATCH`，程序里显示的版本和 exe 文件属性里的版本都从这里来），提交后打同名标签（如 `v2.1.0`）推上去：`.github/workflows/release.yml` 会编译、跑回归测试，再把 `DeskNote.exe` 发到 Releases。
 
 ## 测试与调试
 
