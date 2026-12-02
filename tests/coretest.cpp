@@ -270,6 +270,57 @@ static void TestMerge()
     Check("规范化目录", SyncNormFolder(Str(L" DeskNote\\sub/ ")).Eq(L"/DeskNote/sub") && SyncNormFolder(Str()).Eq(L"/DeskNote"));
 }
 
+// 子级、索引、不认识的字段（gopan doc/39 九）
+static void TestTree()
+{
+    Str json = Str(L"{\"title\":\"T\",\"tags\":[\"x\"],\"items\":["
+                   L"{\"text\":\"A\",\"fold\":true},{\"text\":\"A1\",\"level\":1,\"color\":\"red\"},{\"text\":\"A2\",\"level\":2},"
+                   L"{\"text\":\"B\",\"level\":0,\"fold\":true},{\"text\":\"L\",\"note\":\"20261201-153045-a1b2c3\"},{\"text\":\"X\",\"note\":\"../evil\"}]}");
+    NoteData* n = NoteData::FromContentJson(json, Str(L"t"));
+    bool ok = n && n->items.n == 6 && n->items[0].fold && n->items[1].level == 1 && n->items[2].level == 2 && n->items[3].level == 0;
+    Check("层级、收起读进来", ok);
+    Check("没有子项的去掉 fold", n && !n->items[3].fold);
+    Check("链接的便签 id 读进来，坏 id 不认", n && n->items[4].note.Eq(L"20261201-153045-a1b2c3") && n->items[5].note.Empty());
+    Check("子项范围", n && SubtreeEnd(n->items, 0) == 3 && SubtreeEnd(n->items, 1) == 3 && SubtreeEnd(n->items, 3) == 4 && HasChildren(n->items, 1) && !HasChildren(n->items, 2));
+    Str out = n ? n->ContentJson() : Str();
+    Check("写回：层级、收起、链接、不认识的字段都在", out.Find(L"\"level\": 1") >= 0 && out.Find(L"\"fold\": true") >= 0 && out.Find(L"\"note\": \"20261201-153045-a1b2c3\"") >= 0 &&
+                                                   out.Find(L"\"color\": \"red\"") >= 0 && out.Find(L"\"tags\"") >= 0, out);
+    NoteData* n2 = NoteData::FromContentJson(out, Str(L"t"));
+    Check("写回再读一样（不会每次同步都变）", n2 && n2->ContentJson() == out);
+    delete n2;
+    Check("没有层级的条目不写 level（老便签内容不变）", out.Find(L"\"level\": 0") < 0);
+    delete n;
+
+    n = NoteData::FromContentJson(Str(L"{\"title\":\"T\",\"items\":[{\"text\":\"A\",\"level\":2},{\"text\":\"B\",\"level\":2},{\"text\":\"C\",\"level\":9},{\"text\":\"D\",\"level\":-1}]}"), Str(L"t"));
+    Check("整理层级：第一条 0 级、每条最多深一级、最深三级", n && n->items[0].level == 0 && n->items[1].level == 1 && n->items[2].level == 2 && n->items[3].level == 0,
+          n ? n->ContentJson() : Str());
+    delete n;
+
+    NoteData e;
+    e.id = L"t";
+    NoteItem blank; blank.level = 1; e.items.Push(blank);
+    NoteItem a; a.text = L"A"; e.items.Push(a);
+    Check("空条目（编辑中的新条目）不写进文件", e.ContentJson().Find(L"\"level\"") < 0);
+
+    // 合并：远端缩进了一条、本地加了一条 → 都留下；两条链接标题一样（都叫 ToDo）但指向不同便签 → 不混成一条
+    Str base = Str(L"{\"title\":\"T\",\"items\":[{\"text\":\"A\"},{\"text\":\"B\"}]}");
+    Str local = Str(L"{\"title\":\"T\",\"items\":[{\"text\":\"A\"},{\"text\":\"B\"},{\"text\":\"ToDo\",\"note\":\"n1\"}]}");
+    Str remote = Str(L"{\"title\":\"T\",\"items\":[{\"text\":\"A\"},{\"text\":\"B\",\"level\":1},{\"text\":\"ToDo\",\"note\":\"n2\"}]}");
+    NoteData* m = NoteData::FromContentJson(SyncMergeNote(base, local, remote, Str(L"t")), Str(L"t"));
+    Check("合并：远端改的层级留下", m && m->items.n >= 2 && m->items[1].text.Eq(L"B") && m->items[1].level == 1, m ? m->ContentJson() : Str());
+    int links = 0;
+    for (int i = 0; m && i < m->items.n; i++) if (m->items[i].note.n) links++;
+    Check("合并：标题一样、指向不同便签的两条链接都在", links == 2, m ? m->ContentJson() : Str());
+    delete m;
+    // 远端在父项下加了子项：插在父项后面（按远端的前一条定位）
+    base = Str(L"{\"title\":\"T\",\"items\":[{\"text\":\"P\"},{\"text\":\"Q\"}]}");
+    local = Str(L"{\"title\":\"T\",\"items\":[{\"text\":\"P\"},{\"text\":\"Q\",\"done\":true}]}");
+    remote = Str(L"{\"title\":\"T\",\"items\":[{\"text\":\"P\"},{\"text\":\"P1\",\"level\":1},{\"text\":\"Q\"}]}");
+    m = NoteData::FromContentJson(SyncMergeNote(base, local, remote, Str(L"t")), Str(L"t"));
+    Check("合并：远端加的子项落在父项下面", m && m->items.n == 3 && m->items[1].text.Eq(L"P1") && m->items[1].level == 1 && m->items[2].done, m ? m->ContentJson() : Str());
+    delete m;
+}
+
 int main(int argc, char** argv)
 {
     if (argc < 2) { printf("用法：coretest <临时目录>\n"); return 2; }
@@ -285,6 +336,7 @@ int main(int argc, char** argv)
     TestUpdate();
     TestMerge();
     TestImages();
+    TestTree();
     if (g_fail) printf("FAILED %d\n", g_fail);
     else printf("ALL PASSED %d\n", g_pass);
     return g_fail ? 1 : 0;

@@ -20,9 +20,24 @@ struct NoteItem
     bool reminded = false;
     int repeat = RepeatNone;          // 重复的提醒：到点后顺延到下一次（不变红）
     Str image;                        // 图片：数据目录 images\ 里的文件名（内容 SHA-256 前 16 位 + 扩展名）；有图时文字可以为空
+    // 子级和索引（gopan doc/39 九）：条目还是平铺的一列，level 表示缩进几级，后面紧跟着的更深的条目就是它的子项
+    int level = 0;                    // 0..MaxLevel
+    bool fold = false;                // 子项收起来（只对有子项的条目有意义）
+    Str note;                         // 索引：点开别的便签（便签 id）；text 存建链接时那张便签的标题，旧版本只当普通文字显示
+    Str extra;                        // 不认识的字段（以后的版本加的）：原样留着，写回时带上（JSON 对象）
+    bool Blank() const { return !text.Trim().n && !image.n && !note.n; } // 什么都没有（编辑中的新条目）：不写进文件
     JVal* ToJson() const;
     static bool From(JVal* v, NoteItem* out);
 };
+
+const int MaxLevel = 2; // 最多三级
+
+// 条目 i 的子项到哪为止：返回 i 后面第一条不比它深的位置（没有子项时是 i + 1）
+int SubtreeEnd(const Vec<NoteItem>& items, int i);
+inline bool HasChildren(const Vec<NoteItem>& items, int i) { return SubtreeEnd(items, i) > i + 1; }
+// 整理层级：第一条是 0 级，每条最多比前一条深一级、不超过 MaxLevel；没有子项的去掉 fold
+void NormalizeItems(Vec<NoteItem>& items);
+bool ValidNoteId(const Str& id);
 
 struct NoteData
 {
@@ -39,6 +54,7 @@ struct NoteData
     bool hasPos = false;
     double x = 0, y = 0;              // 物理像素
     double width = 340, height = 420; // DIP
+    Str extra;                        // 顶层不认识的字段：原样留着（JSON 对象）
 
     static Str NewId();
     NoteData* CloneStyle() const;

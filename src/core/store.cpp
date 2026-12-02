@@ -22,6 +22,33 @@ static u32 ParseColor(const Str& s, u32 def)
     return v;
 }
 
+// 不认识的字段：读的时候存成一个 JSON 对象的文字，写的时候接在后面（同名的以认识的为准）
+static Str ExtraOf(const JVal* v, const wchar_t* const* known, int nKnown)
+{
+    Str s;
+    for (int i = 0; i < v->keys.n; i++)
+    {
+        bool k = false;
+        for (int j = 0; j < nKnown && !k; j++) k = v->keys[i].Eq(known[j]);
+        if (k) continue;
+        s.Ch(s.n ? L',' : L'{');
+        JEscape(s, v->keys[i]);
+        s.Ch(L':');
+        s += JWrite(v->arr[i]);
+    }
+    if (s.n) s.Ch(L'}');
+    return s;
+}
+static void AppendExtra(JVal* o, const Str& extra)
+{
+    if (!extra.n) return;
+    JVal* x = JParse(extra);
+    if (x && x->t == JObj)
+        for (int i = 0; i < x->keys.n; i++)
+            if (!o->Get(x->keys[i].c())) { o->Set(x->keys[i].c(), x->arr[i]); x->arr[i] = nullptr; }
+    delete x;
+}
+
 // ---- 条目 ----
 JVal* NoteItem::ToJson() const
 {
@@ -34,7 +61,40 @@ JVal* NoteItem::ToJson() const
         static const wchar_t* names[] = { L"", L"daily", L"weekdays", L"weekly" };
         if (repeat > RepeatNone && repeat <= RepeatWeekly) o->SetStr(L"repeat", Str(names[repeat]));
     }
+    if (level > 0) o->SetNum(L"level", level);
+    if (fold) o->SetBool(L"fold", true);
+    if (note.n) o->SetStr(L"note", note);
+    AppendExtra(o, extra);
     return o;
+}
+
+bool ValidNoteId(const Str& id)
+{
+    if (id.n < 1 || id.n > 64) return false;
+    for (int i = 0; i < id.n; i++)
+    {
+        wchar_t c = id.p[i];
+        if (!((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || c == L'-' || c == L'_')) return false;
+    }
+    return true;
+}
+
+int SubtreeEnd(const Vec<NoteItem>& items, int i)
+{
+    int j = i + 1;
+    while (j < items.n && items.p[j].level > items.p[i].level) j++;
+    return j;
+}
+
+void NormalizeItems(Vec<NoteItem>& items)
+{
+    for (int i = 0; i < items.n; i++)
+    {
+        int maxL = i == 0 ? 0 : Min(items.p[i - 1].level + 1, MaxLevel);
+        items.p[i].level = Clamp(items.p[i].level, 0, maxL);
+    }
+    for (int i = 0; i < items.n; i++)
+        if (items.p[i].fold && !HasChildren(items, i)) items.p[i].fold = false;
 }
 
 Time NextRepeat(Time t, int repeat, Time after)
@@ -75,6 +135,12 @@ bool NoteItem::From(JVal* v, NoteItem* out)
         Str rp = v->Str_(L"repeat", L"");
         out->repeat = rp.Eq(L"daily") ? RepeatDaily : rp.Eq(L"weekdays") ? RepeatWeekdays : rp.Eq(L"weekly") ? RepeatWeekly : RepeatNone;
     }
+    out->level = Clamp((int)v->Num(L"level", 0), 0, MaxLevel);
+    out->fold = v->Bool(L"fold", false);
+    Str nt = v->Str_(L"note", L"");
+    if (ValidNoteId(nt)) out->note = nt;
+    static const wchar_t* const known[] = { L"text", L"done", L"image", L"remind", L"reminded", L"repeat", L"level", L"fold", L"note" };
+    out->extra = ExtraOf(v, known, 9);
     return true;
 }
 
@@ -138,7 +204,7 @@ static double Round0(double v) { return (double)(i64)(v + (v >= 0 ? 0.5 : -0.5))
 JVal* NoteData::ToJson() const
 {
     JVal* items_ = JNewArr();
-    for (int i = 0; i < items.n; i++) items_->Add(items.p[i].ToJson());
+    for (int i = 0; i < items.n; i++) if (!items.p[i].Blank()) items_->Add(items.p[i].ToJson());
     JVal* style = JNewObj();
     style->SetNum(L"opacity", opacity)->SetNum(L"fontSize", fontSize)->SetNum(L"fontWeight", fontWeight)
         ->SetStr(L"textColor", ColorStr(textColor))->SetStr(L"bgColor", ColorStr(bgColor))
@@ -151,6 +217,7 @@ JVal* NoteData::ToJson() const
     win->SetNum(L"width", Round1(width))->SetNum(L"height", Round1(height));
     JVal* o = JNewObj();
     o->SetStr(L"title", title)->Set(L"items", items_)->Set(L"style", style)->Set(L"window", win);
+    AppendExtra(o, extra);
     return o;
 }
 Str NoteData::ContentJson() const
@@ -163,7 +230,7 @@ Str NoteData::ContentJson() const
 }
 void NoteData::CopyContentFrom(const NoteData& s)
 {
-    title = s.title; items = s.items;
+    title = s.title; items = s.items; extra = s.extra;
     opacity = s.opacity; fontSize = s.fontSize; fontWeight = s.fontWeight;
     textColor = s.textColor; bgColor = s.bgColor; shadow = s.shadow; checkboxes = s.checkboxes;
 }
@@ -179,8 +246,11 @@ NoteData* NoteData::From(JVal* d, const Str& id)
         for (int i = 0; i < items->Count(); i++)
         {
             NoteItem it;
-            if (NoteItem::From(items->At(i), &it) && (it.text.Trim().n || it.image.n)) n->items.Push(Move(it));
+            if (NoteItem::From(items->At(i), &it) && !it.Blank()) n->items.Push(Move(it));
         }
+    NormalizeItems(n->items);
+    static const wchar_t* const known[] = { L"title", L"items", L"style", L"window" };
+    n->extra = ExtraOf(d, known, 4);
     JVal* s = d->Get(L"style");
     if (s && s->t == JObj)
     {

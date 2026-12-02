@@ -297,6 +297,27 @@ static void SyncTests(const Str& server, const Str& key)
         RemoveFile(f.c());
     }
 
+    // 子级、不认识的字段（gopan doc/39 九）：网页 / App（或以后的版本）加的子项和新字段拉下来；本地再改、推上去时新字段还在
+    WaitUntil(idle, 10000);
+    {
+        remoteEdit([](NoteData* o) {
+            NoteItem p; p.text = L"网页加的父项"; o->items.Push(p);
+            NoteItem c; c.text = L"网页加的子项"; c.level = 1; c.extra = L"{\"color\":\"red\"}"; o->items.Push(c);
+            o->extra = L"{\"tags\":[\"x\"]}";
+        });
+        SyncNow(app->sync);
+        WaitUntil([&]() { return HasItem(a->d, L"网页加的子项"); }, 15000);
+        WaitUntil(idle, 10000);
+        int ci = -1;
+        for (int i = 0; i < a->d->items.n; i++) if (a->d->items[i].text.Eq(L"网页加的子项")) ci = i;
+        Check(L"子级：远端加的子项拉下来还是子项", ci > 0 && a->d->items[ci].level == 1 && a->d->items[ci - 1].text.Eq(L"网页加的父项"));
+        a->TestTypeItem(a->d->items.n, L"子级同步后本地加的");
+        WaitUntil([&]() { return RemoteRead(server, key, path, nullptr).Find(L"子级同步后本地加的") >= 0; }, 15000);
+        Str rt = RemoteRead(server, key, path, nullptr);
+        Check(L"不认识的字段：本地改完推上去还在", rt.Find(L"子级同步后本地加的") >= 0 && rt.Find(L"\"color\"") >= 0 && rt.Find(L"\"tags\"") >= 0 && rt.Find(L"\"level\": 1") >= 0, rt);
+        WaitUntil(idle, 10000);
+    }
+
     // 删除测试用的便签（原来用冲突副本，现在不生成副本了）
     app->CreateNoteFromContent(a->d->ContentJson(), L"（删除测试）");
     NoteWin* copy = nullptr;
@@ -644,6 +665,25 @@ static void Phase1(const Str& server, const Str& key)
             GetWindowRect(h, &wr);
             if (cursorOver || neighbor) Check(L"交互：贴边胶囊到时间缩进去（跳过：鼠标在上面或右边挨着别的屏）", true);
             else Check(L"交互：贴边胶囊到时间缩进去", t->TestCapHidden() && wr.left >= wa.right - 10, Num(wa.right - wr.left));
+            // 移上去弹出、移开立即缩回去（不等 700ms 的定时器）：发一条移动，再发离开
+            if (!cursorOver && !neighbor && t->TestCapHidden())
+            {
+                SendMessageW(h, WM_MOUSEMOVE, 0, MAKELPARAM(2, 2));
+                bool shown = !t->TestCapHidden();
+                GetCursorPos(&cur);
+                bool overCard = t->TestPreviewAt(PointI{ cur.x, cur.y });
+                SendMessageW(h, WM_MOUSELEAVE, 0, 0);
+                Pump(300);
+                GetWindowRect(h, &wr);
+                if (overCard) Check(L"交互：移开胶囊立即缩回去（跳过：鼠标在预览卡片上）", true);
+                else Check(L"交互：移开胶囊立即缩回去", shown && t->TestCapHidden() && !t->TestPreviewAt(PointI{ cur.x, cur.y }) && wr.left >= wa.right - 10, Num(wa.right - wr.left));
+            }
+            {
+                RectI cap = { 1000, 200, 1040, 236 }, card = { 700, 200, 994, 500 }; // 贴右边：卡片在左边，中间缝 6 像素
+                Check(L"胶囊和卡片之间的缝", CapsuleGapHit(cap, card, PointI{ 996, 210 }) && CapsuleGapHit(cap, card, PointI{ 996, 450 })
+                    && !CapsuleGapHit(cap, card, PointI{ 1010, 300 }) && !CapsuleGapHit(cap, card, PointI{ 996, 520 })
+                    && CapsuleGapHit(RectI{ 100, 500, 300, 536 }, RectI{ 100, 200, 300, 494 }, PointI{ 150, 497 }));
+            }
             t->Expand();
             Check(L"交互：缩进的胶囊能展开", !t->d->collapsed && t->win != nullptr);
         }
@@ -683,6 +723,149 @@ static void Phase1(const Str& server, const Str& key)
         Check(L"每块屏上便签窗口按那块屏的缩放比例画", ok, detail);
         app->DeleteNote(sn, false);
         Pump(200);
+    }
+
+    // ---- 子级与索引（gopan doc/39 九）----
+    {
+        Vec<NoteItem> its;
+        const wchar_t* texts[] = { L"父A", L"子A1", L"子A2", L"兄B" };
+        const int lvls[] = { 0, 1, 1, 0 };
+        for (int i = 0; i < 4; i++) { NoteItem x; x.text = texts[i]; x.level = lvls[i]; its.Push(x); }
+        NoteWin* t = app->CreateNoteWith(nullptr, Str(L"子级测试"), its);
+        t->d->checkboxes = true;
+        t->Save();
+        t->Render();
+        auto lv = [&]() {
+            Str s;
+            for (int i = 0; i < t->d->items.n; i++) { if (i) s.Ch(L','); s += t->d->items[i].text; s.Ch(L':'); s.Int(t->d->items[i].level); }
+            return s;
+        };
+        Check(L"子级：四条都画出来", t->TestVisibleRows() == 4, Num(t->TestVisibleRows()));
+        float bx0 = 0, cx0 = 0, y0 = 0, bx1 = 0, cx1 = 0, y1 = 0;
+        t->TestRowBox(0, &bx0, &cx0, &y0);
+        t->TestRowBox(1, &bx1, &cx1, &y1);
+        Check(L"子级：子项往右缩进、父项有折叠箭头", bx1 > bx0 && cx0 > 0 && cx1 == 0);
+        t->TestToggleFold(0);
+        Check(L"子级：收起后子项不画", t->TestVisibleRows() == 2 && t->d->items[0].fold, Num(t->TestVisibleRows()));
+        NoteData* f = ReadNoteFile(t->d->id);
+        Check(L"子级：层级和收起存进文件", f && f->items.n == 4 && f->items[1].level == 1 && f->items[0].fold);
+        delete f;
+        t->TestClick(cx0 + 3, y0); // 走鼠标的路径点折叠箭头
+        Check(L"子级：点箭头展开", !t->d->items[0].fold && t->TestVisibleRows() == 4);
+        float ckx = 0, cky = 0;
+        t->TestCheckPoint(0, &ckx, &cky);
+        t->TestClick(ckx, cky);
+        Check(L"子级：勾父项连子项一起勾", t->d->items[0].done && t->d->items[1].done && t->d->items[2].done && !t->d->items[3].done);
+        t->Undo();
+        Check(L"子级：撤销勾选全部回来", !t->d->items[0].done && !t->d->items[1].done && !t->d->items[2].done);
+        // 缩进 / 取消缩进
+        t->TestShift(1, 1);
+        Check(L"子级：不能比上一条深两级", t->d->items[1].level == 1, lv());
+        t->TestShift(2, 1);
+        Check(L"子级：缩进成上一条的子项", t->d->items[2].level == 2, lv());
+        t->TestShift(2, 1);
+        Check(L"子级：最多三级", t->d->items[2].level == 2, lv());
+        t->TestShift(0, -1);
+        Check(L"子级：顶层不能再取消缩进", t->d->items[0].level == 0, lv());
+        t->TestShift(3, 1);
+        Check(L"子级：缩进后成了上面那条的子项", t->d->items[3].level == 1 && SubtreeEnd(t->d->items, 0) == 4, lv());
+        t->Undo();
+        t->Undo();
+        Check(L"子级：缩进能撤销", lv().Eq(L"父A:0,子A1:1,子A2:1,兄B:0"), lv());
+        // 拖动：兄B 往上拖过父A，父A 整块让位
+        float bxB = 0, cxB = 0, yB = 0;
+        t->TestRowBox(3, &bxB, &cxB, &yB);
+        t->TestDrag(3, 0, y0 - yB - 2);
+        Check(L"子级：往上拖越过父项（父项连子项一起让位）", lv().Eq(L"兄B:0,父A:0,子A1:1,子A2:1"), lv());
+        // 父A（连子项）往右拖一个缩进：变成兄B 的子项
+        t->TestDrag(1, bx1 - bx0 + 2, 0);
+        Check(L"子级：往右拖改层级，子项跟着", lv().Eq(L"兄B:0,父A:1,子A1:2,子A2:2"), lv());
+        t->Undo();
+        t->Undo();
+        Check(L"子级：拖动能撤销", lv().Eq(L"父A:0,子A1:1,子A2:1,兄B:0"), lv());
+        // 上移 / 下移：和同级的整块换
+        t->TestMove(3, -1);
+        Check(L"子级：上移和同级的整块换位置", lv().Eq(L"兄B:0,父A:0,子A1:1,子A2:1"), lv());
+        t->Undo();
+        t->TestMove(1, -1);
+        Check(L"子级：第一个子项不能上移出父项", lv().Eq(L"父A:0,子A1:1,子A2:1,兄B:0"), lv());
+        // 添加子项：插在子项最后；空着提交不留下、不进回收站
+        t->TestInsert(SubtreeEnd(t->d->items, 0), 1, L"子A3");
+        Check(L"子级：添加子项插在子项最后", lv().Eq(L"父A:0,子A1:1,子A2:1,子A3:1,兄B:0"), lv());
+        int trash0 = app->trash.n;
+        t->TestInsert(1, 2, L"");
+        Check(L"子级：添加子项空着提交就去掉、不进回收站", t->d->items.n == 5 && app->trash.n == trash0, lv());
+        // 末尾新加：Tab 缩进，不能比上一条深两级
+        t->BeginEdit(t->d->items.n);
+        t->TestEditKey(KeyTab, 0);
+        t->TestEditKey(KeyTab, 0);
+        Check(L"子级：新加的条目 Tab 缩进、最多比上一条深一级", t->TestNewLevel() == 1, Num(t->TestNewLevel()));
+        t->CommitEdit(false);
+        t->TestBeginEdit(t->d->items.n, L"兄B的子项");
+        t->TestEditKey(KeyTab, 0);
+        t->CommitEdit(true);
+        Check(L"子级：Tab 后保存成子项", t->d->items.Last().text.Eq(L"兄B的子项") && t->d->items.Last().level == 1, lv());
+        // 编辑已有的一条时 Shift+Tab：取消缩进
+        t->TestBeginEdit(t->d->items.n - 1, L"兄B的子项");
+        t->TestEditKey(KeyTab, ModShift);
+        t->CommitEdit(true);
+        Check(L"子级：编辑时 Shift+Tab 取消缩进", t->d->items.Last().level == 0, lv());
+        t->Undo();
+        Check(L"子级：编辑时的缩进能撤销", t->d->items.Last().level == 1, lv());
+        // 清除已完成：子项没做完的父项留着
+        t->d->items[0].done = true;
+        t->d->items[1].done = true;
+        t->TestClearDone();
+        Check(L"子级：清除已完成，子项没做完的父项留着", lv().Eq(L"父A:0,子A2:1,子A3:1,兄B:0,兄B的子项:1"), lv());
+        t->d->items[0].done = false;
+        // 删除父项连子项，撤销整块回来
+        trash0 = app->trash.n;
+        t->TestMenuDelete(3);
+        Check(L"子级：删除父项连子项进回收站", lv().Eq(L"父A:0,子A2:1,子A3:1") && app->trash.n == trash0 + 2, lv());
+        t->Undo();
+        Check(L"子级：撤销删除整块回来", lv().Eq(L"父A:0,子A2:1,子A3:1,兄B:0,兄B的子项:1") && app->trash.n == trash0, lv());
+
+        // ---- 索引 ----
+        Vec<NoteItem> none;
+        NoteWin* g = app->CreateNoteWith(nullptr, Str(L"索引目标"), none);
+        t->TestLink(t->d->items.n, g);
+        int li = t->d->items.n - 1;
+        Check(L"索引：加一条链接（存 id 和标题）", t->d->items[li].note == g->d->id && t->d->items[li].text.Eq(L"索引目标"));
+        NoteData* f2 = ReadNoteFile(t->d->id);
+        Check(L"索引：链接存进文件", f2 && f2->items.n == t->d->items.n && f2->items.Last().note == g->d->id);
+        delete f2;
+        Str before, after;
+        ReadFileText(Store::NotePath(t->d->id).c(), &before);
+        g->d->title = L"索引目标（改名）";
+        g->Save();
+        t->Render();
+        ReadFileText(Store::NotePath(t->d->id).c(), &after);
+        Check(L"索引：目标改名不动索引便签的文件（显示时取现在的标题）", before == after);
+        g->SetHidden(true);
+        t->TestOpenLink(li);
+        Check(L"索引：点开隐藏的便签临时显示", g->win != nullptr && g->tempShown && app->peeking);
+        app->EndPeek();
+        Pump(50);
+        Check(L"索引：点到别处后收回去，还是隐藏的", g->win == nullptr && g->d->hidden);
+        g->SetHidden(false);
+        g->Collapse();
+        t->TestOpenLink(li);
+        Check(L"索引：点开胶囊就展开", g->win != nullptr && !g->d->collapsed);
+        app->EndPeek();
+        Pump(50);
+        Check(L"索引：找不到的便签", !app->OpenLinked(t, Str(L"20990101-000000-ffffff")));
+        // 转成便签：标题是这一条，子项带过去（升到顶层）；这一条换成链接
+        int notes0 = app->notes.n;
+        t->TestConvert(0);
+        NoteWin* nw = app->notes.n == notes0 + 1 ? app->notes.Last() : nullptr;
+        Check(L"索引：转成便签，子项带过去升到顶层", nw && nw->d->title.Eq(L"父A") && nw->d->items.n == 2 && nw->d->items[0].text.Eq(L"子A2") && nw->d->items[0].level == 0,
+              nw ? Texts(nw->d) : Str());
+        Check(L"索引：原来那条换成链接，子项拿走", nw && t->d->items[0].note == nw->d->id && !HasItem(t->d, L"子A2"), lv());
+        t->Undo();
+        Check(L"索引：转成便签能撤销", t->d->items[0].note.Empty() && HasItem(t->d, L"子A2"), lv());
+        t->Redo();
+        t->TestToggleFold(1); // 兄B 收起来，重启后检查
+        WriteAtomic(PathJoin(Store::Dir, L"tree-id.txt").c(), t->d->id);
     }
 
     // ---- 隐藏（便签管理）：只在这台电脑上，窗口销毁，提到最前时跳过 ----
@@ -745,6 +928,11 @@ static void Phase2()
     ReadFileText(PathJoin(Store::Dir, L"hidden-id.txt").c(), &hid);
     NoteWin* hw = app->Find(hid.Trim());
     Check(L"重启后隐藏的便签还隐藏着（没有窗口）", hw && hw->d->hidden && !hw->win);
+    Str tid;
+    ReadFileText(PathJoin(Store::Dir, L"tree-id.txt").c(), &tid);
+    NoteWin* tw = app->Find(tid.Trim());
+    Check(L"重启后子级、收起、链接都还在", tw && tw->d->items.n == 4 && tw->d->items[0].note.n && tw->d->items[1].fold && tw->d->items[2].level == 1 &&
+                                            app->Find(tw->d->items[0].note) != nullptr);
 }
 
 void SelfTestRun(const Str& phase, const Str& outFile, const Str& server, const Str& key)

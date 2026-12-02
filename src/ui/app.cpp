@@ -37,7 +37,10 @@ void App::Start()
         list.Push(n);
     }
 
+    loading = true;
     for (int i = 0; i < list.n; i++) OpenWindow(list[i]);
+    loading = false;
+    RefreshLinks(); // 索引条目显示的是别的便签的标题：都读进来以后再画一遍
     Store::DailyBackup();
     Shell::TrayShow();
     ApplyHotkeys();
@@ -58,7 +61,20 @@ NoteWin* App::OpenWindow(NoteData* n)
     notes.Push(w);
     if (!n->hidden) w->Create(); // 隐藏的不建窗口
     if (manageWnd) ManageWindowRefresh(manageWnd);
+    if (!loading) RefreshLinks();
     return w;
+}
+
+// 有索引条目的便签重画（别的便签改了标题、新建、删除、恢复以后）
+void App::RefreshLinks()
+{
+    for (int i = 0; i < notes.n; i++)
+    {
+        NoteWin* w = notes[i];
+        if (!w->win) continue;
+        for (int k = 0; k < w->d->items.n; k++)
+            if (w->d->items[k].note.n) { w->Render(); break; }
+    }
 }
 
 NoteWin* App::Find(const Str& id)
@@ -84,6 +100,51 @@ void App::CreateNote(NoteWin* from)
     Store::SaveNote(n);
     NoteWin* w = OpenWindow(n);
     w->BeginEdit(0);
+}
+
+NoteWin* App::CreateNoteWith(NoteWin* from, const Str& title, const Vec<NoteItem>& items)
+{
+    NoteData* n = from ? from->d->CloneStyle() : nullptr;
+    if (!n) { n = new NoteData(); n->id = NoteData::NewId(); }
+    n->title = title.n ? title : Str(L"新便签");
+    n->items = items;
+    NormalizeItems(n->items);
+    n->collapsed = false;
+    if (from)
+    {
+        from->SaveLayout();
+        if (from->d->hasPos && !from->d->collapsed) { n->hasPos = true; n->x = from->d->x + 60; n->y = from->d->y + 60; }
+    }
+    Store::SaveNote(n);
+    return OpenWindow(n);
+}
+
+// 索引条目点开（gopan doc/39 九）：在桌面上的提到最前、闪一下；胶囊展开；这台电脑上隐藏的临时显示。
+// 都按「临时提到最前」处理：点到别的程序时放回去，临时显示的收回去
+bool App::OpenLinked(NoteWin* from, const Str& id)
+{
+    NoteWin* w = Find(id);
+    if (!w || w->deleted)
+    {
+        // 在回收站里：问要不要恢复
+        for (int i = 0; i < trash.n; i++)
+        {
+            TrashEntry* e = trash[i];
+            if (!e->kind.Eq(L"note") || !e->note || e->note->id != id) continue;
+            if (!Wnd::Ask(from ? from->win : nullptr, Str(L"便签在回收站里"), L"「" + e->note->title + L"」已经删除，在回收站里。恢复它吗？")) return true;
+            Restore(e);
+            w = Find(id);
+            break;
+        }
+        if (!w || w->deleted) return false;
+    }
+    if (!w->win) w->ShowTemporarily();
+    if (!w->win) return true;
+    if (w->d->collapsed) w->Expand();
+    peeking = true; // 闪完不放回去，点到别的程序时才放回去（EvAppActivate → EndPeek）
+    w->Locate();
+    Wnd::Foreground(w->win);
+    return true;
 }
 
 void App::DeleteNote(NoteWin* w, bool confirm)
@@ -291,6 +352,7 @@ void App::ShowNotice(const Str& title, const Str& text, NoteWin* w)
 // =====================================================================
 void App::OnNoteSaved()
 {
+    RefreshLinks();
     if (sync) SyncTouch(sync);
     if (manageWnd) ManageWindowRefresh(manageWnd);
 }

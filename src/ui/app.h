@@ -24,9 +24,17 @@ struct UndoStep
 };
 
 // chipLeft：提醒标签左边，0 = 没有；imgLeft..imgBottom：条目里的图（imgRight = 0 没有图），和 top / bottom 一样含滚动
-struct RowInfo { int index; float top, bottom, textLeft, chipLeft, imgLeft, imgTop, imgRight, imgBottom; };
+// boxLeft：勾选框左边（按层级缩进过）；chevLeft / chevW：折叠箭头（0 = 不是父项）；badgeLeft..badgeRight：收起时的子项计数；
+// linkLeft：索引条目的链接图标；textW：文字排版用的宽度
+struct RowInfo
+{
+    int index;
+    float top, bottom, textLeft, chipLeft, imgLeft, imgTop, imgRight, imgBottom;
+    float boxLeft, chevLeft, chevW, badgeLeft, badgeRight, linkLeft, textW;
+};
 
 struct NotePreview;
+bool CapsuleGapHit(const RectI& a, const RectI& b, PointI p); // p 在胶囊 a 和预览卡片 b 之间的缝里
 
 class NoteWin : public WinHandler
 {
@@ -97,6 +105,22 @@ public:
     bool TestCheckPoint(int index, float* x, float* y); // 第 index 条勾选框的中心（窗口 DIP）
     bool TestDocked() const { return dockL || dockR || dockT || dockB; }
     bool TestCapHidden() const { return capHidden; }
+    bool TestPreviewAt(PointI p) const; // 悬停预览开着，而且 p（屏幕坐标）在它上面
+    int TestVisibleRows() const { return rows.n; }
+    void TestShift(int i, int delta) { ShiftItem(i, delta); }
+    void TestToggleFold(int i) { ToggleFold(i); }
+    void TestClick(float x, float y) { OnLButtonDown(x, y, false, 0); } // 窗口 DIP
+    bool TestRowBox(int index, float* boxLeft, float* chevLeft, float* y) const;
+    void TestDrag(int index, float dx, float dy); // 从第 index 条的手柄拖动（DIP）
+    void TestOpenLink(int i) { OpenLink(i); }
+    void TestLink(int i, NoteWin* t) { LinkItem(i, t); }
+    void TestConvert(int i) { ConvertToNote(i); }
+    void TestInsert(int at, int level, const wchar_t* text) { BeginInsert(at, level); editText = text; CommitEdit(true); }
+    void TestEditKey(int vk, int mods) { EditKey(vk, mods); }
+    int TestNewLevel() const { return newLevel; }
+    void TestRunCommand(int cmd, int target) { RunCommand(cmd, target); }
+    void TestClearDone() { BeginChange(); ClearDone(); EndChange(); }
+    void TestMove(int i, int dir) { BeginChange(); MoveItem(i, i + dir); EndChange(); }
 
     static const int NotEditing = -1, TitleIndex = -2;
     // 窗口事件（window.h）
@@ -157,12 +181,33 @@ private:
     int HitRow(float yDip) const;
     int HitEdge(float x, float y) const; // 窗口 DIP；返回哪条边（DragResize 的编号），0 = 不在边上
 
-    // 拖动排序
-    int dragIndex = -1;
+    // 拖动排序：拖的是一整块（这一条和它的子项），左右拖改层级
+    int dragIndex = -1, dragCount = 1, dragLevel0 = 0;
+    float dragX0 = 0;
     bool dragChanged = false;
-    void BeginReorder(int index);
-    void OnReorderMove(float yDip);
+    void BeginReorder(int index, float xDip);
+    void OnReorderMove(float xDip, float yDip);
     void EndReorder();
+
+    // 子级（gopan doc/39 九）
+    int newLevel = 0;                 // 正在末尾新加的那条缩进几级（Tab / Shift+Tab）
+    bool editFresh = false;           // 正在编辑的是「添加子项」插进去的新条目：空着提交就直接去掉
+    void BeginInsert(int at, int level);
+    bool CanShift(int i, int delta) const;
+    void ShiftItem(int i, int delta); // 缩进 / 取消缩进（连子项）
+    void ToggleFold(int i);
+    void SetDone(int i, bool done);   // 连子项一起勾 / 取消
+    void TrashBlock(int i);           // 删掉这一条和它的子项（进回收站）
+    void MoveBlock(int s, int count, int to); // 把 [s, s+count) 挪到去掉它以后的第 to 位
+    void FitBlockLevel(int s, int count, int want); // 挪到新位置后按前后条目定层级（不把后面的条目变成它的子项）
+    void RevealItem(int i);           // 展开 i 的各级父项
+    int SiblingBefore(int i) const;   // 上一个同级条目（-1 = 没有）
+    int SiblingAfter(int i) const;
+    // 索引
+    void OpenLink(int i);
+    void LinkItem(int i, NoteWin* target); // i == items.n：在末尾加一条
+    void UnlinkItem(int i);
+    void ConvertToNote(int i);        // 用这一条的文字新建一张便签（子项带过去），这一条换成指向它的链接
 
     // 撤销
     Vec<UndoStep*> undo, redo;
@@ -204,7 +249,7 @@ private:
     bool previewHover = false;
     void EnterCollapsed();
     void SnapCapsule();
-    void ScheduleCapsuleHide();
+    void ScheduleCapsuleHide(int ms = 700);
     void OnHideTimer();
     bool OtherScreenAt(int x, int y) const;
     void SlideTo(int x, int y);
@@ -253,6 +298,10 @@ struct App
     void Start();
     NoteWin* OpenWindow(NoteData* n);
     void CreateNote(NoteWin* from);
+    NoteWin* CreateNoteWith(NoteWin* from, const Str& title, const Vec<NoteItem>& items); // 转成便签：外观照 from，不进入编辑
+    bool OpenLinked(NoteWin* from, const Str& id); // 索引条目点开：提到最前闪一下，胶囊展开，隐藏的临时显示；找不到返回 false
+    void RefreshLinks();
+    bool loading = false;             // 启动时正在一张张打开便签
     void DeleteNote(NoteWin* w, bool confirm);
     TrashEntry* TrashItem(NoteData* note, int index, const NoteItem& item);
     void Untrash(const Vec<TrashEntry*>& list);

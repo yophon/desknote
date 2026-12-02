@@ -34,6 +34,30 @@ static float CheckColW(const NoteData* d) { return CheckSize(d) + R0((float)d->f
 static float RowGap(const NoteData* d) { return R0((float)d->fontSize * 0.4f); }
 static const float PadX = 24, PadTop = 12, PadBottom = 14, TitleGap = 8;
 static const u32 DueColor = 0xE55B5B;
+// 子级（gopan doc/39 九）：每级缩进一个勾选框的宽度，子项的勾选框对齐父项的文字；有子级的便签左边留一列折叠箭头
+static float IndentW(const NoteData* d) { return CheckColW(d); }
+static float ChevW(const NoteData* d) { return R0((float)d->fontSize * 1.1f); }
+static bool HasTree(const NoteData* d)
+{
+    for (int i = 0; i < d->items.n; i++) if (d->items[i].level > 0) return true;
+    return false;
+}
+
+// 索引条目显示的文字：指向的便签现在的标题（改名自动跟上）；找不到时用存着的标题，标上「找不到了」
+static NoteWin* LinkTarget(const NoteItem& it)
+{
+    if (!it.note.n || !g_app) return nullptr;
+    NoteWin* t = g_app->Find(it.note);
+    return t && !t->deleted ? t : nullptr;
+}
+static Str ShownText(const NoteItem& it, bool* dead = nullptr)
+{
+    if (dead) *dead = false;
+    if (!it.note.n) return it.text;
+    if (NoteWin* t = LinkTarget(it)) return t->d->title;
+    if (dead) *dead = true;
+    return (it.text.n ? it.text : Str(L"便签")) + L"（找不到了）";
+}
 
 static Str FormatWhen(Time t)
 {
@@ -86,21 +110,33 @@ static Str ItemDisplay(const NoteItem& it, int* tagStart)
 static TextLayout* ItemLayout(const NoteData* d, const NoteItem& it, NoteFont f, float width, bool withTag, bool imgTag = false)
 {
     int tag = -1;
-    Str s = withTag ? ItemDisplay(it, &tag) : it.text;
+    bool dead = false;
+    Str shown = ShownText(it, &dead);
+    Str s = shown;
+    if (withTag)
+    {
+        NoteItem t = it;
+        t.text = shown;
+        s = ItemDisplay(t, &tag);
+    }
     int pre = 0;
     if (imgTag && it.image.n)
     {
-        Str p(it.text.n ? L"[图片] " : L"[图片]");
+        Str p(shown.n ? L"[图片] " : L"[图片]");
         pre = p.n;
         s = p + s;
         if (tag >= 0) tag += pre;
     }
     TextLayout* l = MakeLayout(s, f, width, LineH(d));
     if (!l) return nullptr;
-    Vec<LinkSpan> links;
-    FindLinks(it.text, links);
-    for (int i = 0; i < links.n; i++) Gfx::SetUnderline(l, pre + links[i].start, links[i].len);
-    if (d->checkboxes && it.done) Gfx::SetStrike(l, 0, pre + it.text.n);
+    if (it.note.n) { if (!dead) Gfx::SetUnderline(l, pre, shown.n); } // 索引条目整条是链接
+    else
+    {
+        Vec<LinkSpan> links;
+        FindLinks(it.text, links);
+        for (int i = 0; i < links.n; i++) Gfx::SetUnderline(l, pre + links[i].start, links[i].len);
+    }
+    if (d->checkboxes && it.done) Gfx::SetStrike(l, 0, pre + shown.n);
     if (tag >= 0) Gfx::SetSize(l, tag, s.n - tag, R1((float)d->fontSize * 0.85f));
     return l;
 }
@@ -218,11 +254,42 @@ static float ChipWidth(const NoteData* d, const NoteItem& it)
     float f = ChipFont(d);
     return R0(Ui::Measure(RemindText(it), f, IsDue(it) ? 600 : 400) + f + 4 + 16);
 }
-// 条目文字可用的宽度（有提醒标签时让出位置）
-static float ItemTextWidth(const NoteData* d, const NoteItem& it, float avail)
+// 条目文字可用的宽度（有提醒标签、子项计数、链接图标时让出位置；extra 是后两样的宽度）
+static float ItemTextWidth(const NoteData* d, const NoteItem& it, float avail, float extra = 0)
 {
-    float cw = ChipWidth(d, it);
+    float cw = ChipWidth(d, it) + extra;
     return cw > 0 ? Max(40.f, avail - cw - 8) : avail;
+}
+
+// 收起来的父项右边的小标签：子项完成了几条 / 一共几条（不显示勾选框时写 +条数）；收起的子项里有到点的提醒时变红
+static bool FoldBadge(const NoteData* d, int i, Str* text, bool* due)
+{
+    if (i < 0 || i >= d->items.n || !d->items[i].fold) return false;
+    int end = SubtreeEnd(d->items, i), done = 0;
+    if (end <= i + 1) return false;
+    *due = false;
+    for (int j = i + 1; j < end; j++)
+    {
+        if (d->items[j].done) done++;
+        if (IsDue(d->items[j])) *due = true;
+    }
+    *text = Str();
+    if (d->checkboxes) text->Int(done).Ch(L'/').Int(end - i - 1);
+    else text->Ch(L'+').Int(end - i - 1);
+    return true;
+}
+static float BadgeWidth(const NoteData* d, const Str& text) { return R0(Ui::Measure(text, ChipFont(d), 600) + 14); }
+static float LinkIconW(const NoteData* d) { return R0(ChipFont(d) + 8); }
+// 第 i 条右边除提醒标签以外还要让出的宽度（子项计数、链接图标）
+static float RightExtra(const NoteData* d, int i)
+{
+    if (i < 0 || i >= d->items.n) return 0;
+    float w = 0;
+    Str b;
+    bool due;
+    if (FoldBadge(d, i, &b, &due)) w += BadgeWidth(d, b) + 6;
+    if (d->items[i].note.n) w += LinkIconW(d) + 2;
+    return w;
 }
 static void DrawChip(Painter* rt, const NoteData* d, const NoteItem& it, float x, float y, float alpha)
 {
@@ -364,15 +431,26 @@ void NoteWin::Render()
 
         float gap = RowGap(d);
         int n = d->items.n + (editIndex == d->items.n ? 1 : 0);
+        // 有子级时左边留一列折叠箭头（正在加的新条目缩进了也算）
+        float chevW = HasTree(d) || (editIndex == d->items.n && newLevel > 0) ? ChevW(d) : 0;
         for (int i = 0; i < n; i++)
         {
             bool real = i < d->items.n;
             const NoteItem* it = real ? &d->items[i] : nullptr;
-            float rowAlpha = i == dragIndex ? 0.6f : 1;
-            float textX = left + (d->checkboxes ? CheckColW(d) : 0);
+            bool inDrag = dragIndex >= 0 && i >= dragIndex && i < dragIndex + dragCount;
+            float rowAlpha = inDrag ? 0.6f : 1;
+            int level = real ? it->level : newLevel;
+            float boxX = left + chevW + level * IndentW(d);
+            float textX = boxX + (d->checkboxes ? CheckColW(d) : 0);
             float avail = right - textX;
             bool editingRow = i == editIndex;
-            bool dimmed = real && d->checkboxes && it->done;
+            bool dead = false;
+            if (real && it->note.n) ShownText(*it, &dead);
+            bool dimmed = real && ((d->checkboxes && it->done) || dead);
+            bool parent = real && HasChildren(d->items, i);
+            Str badge;
+            bool badgeDue = false, hasBadge = real && !editingRow && FoldBadge(d, i, &badge, &badgeDue);
+            float extra = editingRow ? 0 : RightExtra(d, i);
             TextLayout* l = nullptr;
             float h;
             // 只有图、没有文字的条目：图顶着这一行画；有文字的画在文字下面
@@ -381,19 +459,20 @@ void NoteWin::Render()
             else if (imgOnly) h = 0;
             else
             {
-                l = ItemLayout(d, *it, fb, ItemTextWidth(d, *it, avail), false);
+                l = ItemLayout(d, *it, fb, ItemTextWidth(d, *it, avail, extra), false);
                 h = Max(lineH, LayoutHeight(l));
             }
             float textH = h, imgW = 0, imgH = 0, imgY = 0;
             bool imgReady = false;
             if (real && it->image.n)
             {
-                ImageBox(d, *it, imgOnly ? ItemTextWidth(d, *it, avail) : avail, &imgW, &imgH, &imgReady);
+                ImageBox(d, *it, imgOnly ? ItemTextWidth(d, *it, avail, extra) : avail, &imgW, &imgH, &imgReady);
                 imgY = imgOnly ? y : y + h + ImgGap(d);
                 h = imgOnly ? Max(lineH, imgH) : h + ImgGap(d) + imgH;
             }
-            // 悬停 / 拖动中的行：淡色底 + 左边距里的拖动手柄
+            // 悬停 / 拖动中的行：淡色底 + 左边距里的拖动手柄（拖动的是一整块：这一条和它的子项）
             bool rowHot = real && !editingRow && (i == dragIndex || (showUi && hoverRow == i));
+            if (inDrag && i != dragIndex) Ui::Fill(rt, RectF(6, y - gap / 2, W - 6, y + h + gap / 2), 6, Argb(d->textColor, 0.1f));
             if (rowHot)
             {
                 Ui::Fill(rt, RectF(6, y - gap / 2, W - 6, y + h + gap / 2), 6, Argb(d->textColor, i == dragIndex ? 0.16f : 0.07f));
@@ -403,28 +482,55 @@ void NoteWin::Render()
                         Ui::Circle(rt, cx - 2.5f + k * 5, cy + r * 5, 1.3f, Argb(d->textColor, 0.6f));
             }
             if (editingRow) Ui::Fill(rt, RectF(6, y - gap / 2, W - 6, y + h + gap / 2), 6, Argb(d->textColor, 0.08f));
+            // 折叠箭头：收起的一直显示，展开的淡一些，鼠标在这一行上时清楚些
+            float chevLeft = 0;
+            if (parent && chevW > 0)
+            {
+                chevLeft = boxX - chevW;
+                float a = it->fold ? 0.8f : (rowHot ? 0.7f : 0.3f);
+                Ui::Icon(rt, it->fold ? 0xE76C : 0xE70D, chevLeft + chevW / 2, y + lineH / 2, R1(fs * 0.62f), Argb(d->textColor, a * rowAlpha));
+            }
             if (d->checkboxes)
             {
                 float size = CheckSize(d);
-                DrawCheck(rt, d, left, y + (lineH - size) / 2, size, real && it->done && !editingRow, rowHot, rowAlpha);
+                DrawCheck(rt, d, boxX, y + (lineH - size) / 2, size, real && it->done && !editingRow, rowHot, rowAlpha);
             }
             if (editingRow) DrawEditor(rt, textX, y, avail, textH, false);
-            float chipLeft = 0;
+            float chipLeft = 0, badgeLeft = 0, badgeRight = 0, linkLeft = 0;
             if (l)
             {
                 DrawLayout(rt, textX, y, l, Argb(d->textColor, (dimmed ? 0.45f : 1.f) * rowAlpha), d->shadow && !dimmed);
                 Gfx::Free(l);
             }
+            float rx = right;
             if (real && !editingRow && it->hasRemind)
             {
                 chipLeft = right - ChipWidth(d, *it);
                 DrawChip(rt, d, *it, chipLeft, y + (lineH - ChipH(d)) / 2, rowAlpha * (dimmed ? 0.5f : 1.f));
+                rx = chipLeft - 6;
+            }
+            if (real && !editingRow && it->note.n)
+            {
+                linkLeft = rx - LinkIconW(d);
+                Ui::Icon(rt, 0xE8A7, linkLeft + LinkIconW(d) / 2, y + lineH / 2, ChipFont(d), Argb(d->textColor, (dead ? 0.35f : 0.7f) * rowAlpha));
+                rx = linkLeft - 2;
+            }
+            if (hasBadge)
+            {
+                float bw = BadgeWidth(d, badge), bh = ChipH(d), by = y + (lineH - bh) / 2;
+                badgeRight = rx;
+                badgeLeft = rx - bw;
+                u32 c = badgeDue ? DueColor : d->textColor;
+                Ui::Fill(rt, RectF(badgeLeft, by, badgeRight, by + bh), bh / 2, Argb(c, (badgeDue ? 0.22f : 0.12f) * rowAlpha));
+                Ui::Text(rt, badge, RectF(badgeLeft, by, badgeRight, by + bh), ChipFont(d), 600, Argb(c, (badgeDue ? 1.f : 0.8f) * rowAlpha), Ui::Center);
             }
             if (imgW > 0) DrawItemImage(rt, d, *it, RectF(textX, imgY, textX + imgW, imgY + imgH), imgReady, (dimmed ? 0.45f : 1.f) * rowAlpha);
             RowInfo ri = { i, y + scrollY, y + scrollY + h, textX, chipLeft,
-                           imgW > 0 ? textX : 0, imgY + scrollY, imgW > 0 ? textX + imgW : 0, imgY + scrollY + imgH };
+                           imgW > 0 ? textX : 0, imgY + scrollY, imgW > 0 ? textX + imgW : 0, imgY + scrollY + imgH,
+                           boxX, chevLeft, chevW, badgeLeft, badgeRight, linkLeft, ItemTextWidth(d, real ? *it : NoteItem(), avail, extra) };
             rows.Push(ri);
             y += h + gap;
+            if (real && it->fold) i = SubtreeEnd(d->items, i) - 1; // 收起的子项不画
         }
         contentHeight = y + scrollY - top;
         Gfx::PopClip(rt);
@@ -599,10 +705,20 @@ void NoteWin::TrashItemAt(int i)
     d->items.RemoveAt(i);
 }
 
+// 删掉一条连同子项：从后往前一条条进回收站（回收站里各是一条，恢复时带着层级放回原处）
+void NoteWin::TrashBlock(int i)
+{
+    if (i < 0 || i >= d->items.n) return;
+    for (int j = SubtreeEnd(d->items, i) - 1; j >= i; j--) TrashItemAt(j);
+    NormalizeItems(d->items);
+}
+
+// 清除已完成：自己和子项都完成了才清（从后往前，子项先清，父项清的时候已经没有没完成的子项了）
 void NoteWin::ClearDone()
 {
     for (int i = d->items.n - 1; i >= 0; i--)
-        if (d->items[i].done) TrashItemAt(i);
+        if (d->items[i].done && !HasChildren(d->items, i)) TrashItemAt(i);
+    NormalizeItems(d->items);
     Save();
     Render();
 }
@@ -612,49 +728,175 @@ void NoteWin::RestoreItem(const NoteItem& it, int index)
     CommitEdit(true);
     ClearUndo(); // 恢复后再撤销以前的操作会把恢复的条目弄丢，干脆清掉
     d->items.Insert(Clamp(index, 0, d->items.n), it);
+    NormalizeItems(d->items);
     Save();
     Render();
 }
 
+// 上一个 / 下一个同级条目（中间隔着父项就没有）
+int NoteWin::SiblingBefore(int i) const
+{
+    if (i <= 0 || i >= d->items.n) return -1;
+    int lv = d->items[i].level;
+    for (int j = i - 1; j >= 0; j--)
+    {
+        if (d->items[j].level == lv) return j;
+        if (d->items[j].level < lv) return -1;
+    }
+    return -1;
+}
+int NoteWin::SiblingAfter(int i) const
+{
+    if (i < 0 || i >= d->items.n) return -1;
+    int e = SubtreeEnd(d->items, i);
+    return e < d->items.n && d->items[e].level == d->items[i].level ? e : -1;
+}
+
+// 上移 / 下移：和相邻的同级条目（连各自的子项）换位置
 void NoteWin::MoveItem(int from, int to)
 {
-    if (from < 0 || from >= d->items.n || to < 0 || to >= d->items.n || from == to) return;
-    NoteItem t = d->items[from];
-    d->items.RemoveAt(from);
-    d->items.Insert(to, t);
+    int cnt = from >= 0 && from < d->items.n ? SubtreeEnd(d->items, from) - from : 0;
+    if (!cnt) return;
+    if (to < from)
+    {
+        int p = SiblingBefore(from);
+        if (p < 0) return;
+        MoveBlock(from, cnt, p);
+    }
+    else
+    {
+        int q = SiblingAfter(from);
+        if (q < 0) return;
+        MoveBlock(from, cnt, SubtreeEnd(d->items, q) - cnt);
+    }
     Save();
     Render();
 }
 
-void NoteWin::BeginReorder(int index)
+void NoteWin::MoveBlock(int s, int count, int to)
+{
+    if (s < 0 || count <= 0 || s + count > d->items.n) return;
+    Vec<NoteItem> block;
+    for (int j = 0; j < count; j++) block.Push(d->items[s + j]);
+    for (int j = 0; j < count; j++) d->items.RemoveAt(s);
+    to = Clamp(to, 0, d->items.n);
+    for (int j = 0; j < count; j++) d->items.Insert(to + j, block[j]);
+}
+
+// 块 [s, s+count) 放在新位置后定层级：尽量是 want，但不比前一条深两级、不把后面那条变成它的子项、子项不超过最深一级
+void NoteWin::FitBlockLevel(int s, int count, int want)
+{
+    if (s < 0 || count <= 0 || s + count > d->items.n) return;
+    int head = d->items[s].level, depth = 0;
+    for (int j = s; j < s + count; j++) depth = Max(depth, d->items[j].level - head);
+    int lp = s > 0 ? d->items[s - 1].level : -1;
+    int ln = s + count < d->items.n ? d->items[s + count].level : 0;
+    int hi = Min(lp + 1, MaxLevel - depth);
+    int lv = Clamp(want, ln, Max(ln, hi));
+    int delta = lv - head;
+    if (delta)
+        for (int j = s; j < s + count; j++) d->items[j].level = Clamp(d->items[j].level + delta, 0, MaxLevel);
+    RevealItem(s);
+}
+
+void NoteWin::RevealItem(int i)
+{
+    if (i < 0 || i >= d->items.n) return;
+    int lv = d->items[i].level;
+    for (int j = i - 1; j >= 0 && lv > 0; j--)
+        if (d->items[j].level < lv) { d->items[j].fold = false; lv = d->items[j].level; }
+}
+
+bool NoteWin::CanShift(int i, int delta) const
+{
+    if (i < 0 || i >= d->items.n) return false;
+    int lv = d->items[i].level;
+    if (delta < 0) return lv > 0;
+    int depth = 0, e = SubtreeEnd(d->items, i);
+    for (int j = i; j < e; j++) depth = Max(depth, d->items[j].level - lv);
+    return i > 0 && lv <= d->items[i - 1].level && lv + 1 + depth <= MaxLevel;
+}
+
+// 缩进 / 取消缩进：连子项一起挪一级。取消缩进后，后面原来同级的条目会变成它的子项（平铺的层级就是这样）
+void NoteWin::ShiftItem(int i, int delta)
+{
+    if (!CanShift(i, delta)) return;
+    BeginChange();
+    int e = SubtreeEnd(d->items, i);
+    for (int j = i; j < e; j++) d->items[j].level += delta;
+    RevealItem(i);
+    NormalizeItems(d->items);
+    Save();
+    EndChange();
+    Render();
+}
+
+void NoteWin::ToggleFold(int i)
+{
+    if (i < 0 || i >= d->items.n || !HasChildren(d->items, i)) return;
+    BeginChange();
+    d->items[i].fold = !d->items[i].fold;
+    Save();
+    EndChange();
+    Render();
+}
+
+void NoteWin::SetDone(int i, bool done)
+{
+    if (i < 0 || i >= d->items.n) return;
+    int e = SubtreeEnd(d->items, i);
+    for (int j = i; j < e; j++) d->items[j].done = done;
+}
+
+void NoteWin::BeginReorder(int index, float xDip)
 {
     CommitEdit(true);
     BeginChange();
     dragIndex = index;
+    dragCount = SubtreeEnd(d->items, index) - index;
+    dragLevel0 = d->items[index].level;
+    dragX0 = xDip;
     dragChanged = false;
     Render();
     Wnd::Capture(win, true);
 }
 
-void NoteWin::OnReorderMove(float yDip)
+// 上下：越过相邻那一行的中线就整块挪过去（往下越过展开着的父项就进去当它的第一个子项）；左右：每挪一个缩进宽度改一级
+void NoteWin::OnReorderMove(float xDip, float yDip)
 {
     if (dragIndex < 0) return;
     float y = yDip + scrollY;
+    int s = dragIndex, e = s + dragCount;
+    const RowInfo* prev = nullptr;
+    const RowInfo* next = nullptr;
     for (int k = 0; k < rows.n; k++)
     {
-        int i = rows[k].index;
-        if (i == dragIndex || i >= d->items.n) continue;
-        float mid = (rows[k].top + rows[k].bottom) / 2;
-        if ((i > dragIndex && y > mid) || (i < dragIndex && y < mid))
-        {
-            NoteItem t = d->items[dragIndex];
-            d->items.RemoveAt(dragIndex);
-            d->items.Insert(i, t);
-            dragIndex = i;
-            dragChanged = true;
-            Render();
-            break;
-        }
+        if (rows[k].index < s) prev = &rows[k];
+        else if (rows[k].index >= e && rows[k].index < d->items.n && !next) next = &rows[k];
+    }
+    float steps = (xDip - dragX0) / IndentW(d);
+    int want = dragLevel0 + (int)(steps + (steps >= 0 ? 0.5f : -0.5f));
+    bool moved = false;
+    if (next && y > (next->top + next->bottom) / 2)
+    {
+        int q = next->index;
+        int after = d->items[q].fold ? SubtreeEnd(d->items, q) : q + 1;
+        MoveBlock(s, dragCount, after - dragCount);
+        dragIndex = after - dragCount;
+        moved = true;
+    }
+    else if (prev && y < (prev->top + prev->bottom) / 2)
+    {
+        MoveBlock(s, dragCount, prev->index);
+        dragIndex = prev->index;
+        moved = true;
+    }
+    int before = d->items[dragIndex].level;
+    FitBlockLevel(dragIndex, dragCount, want);
+    if (moved || d->items[dragIndex].level != before)
+    {
+        dragChanged = true;
+        Render();
     }
     // 拖到上下边缘时自动滚动
     float H;
@@ -668,11 +910,104 @@ void NoteWin::EndReorder()
 {
     if (dragIndex < 0) return;
     dragIndex = -1;
+    dragCount = 1;
     Wnd::Capture(win, false);
+    NormalizeItems(d->items);
     if (dragChanged) Save();
     EndChange();
     Render();
     SendToBottom();
+}
+
+// 「添加子项」：在 at 处放一条空的新条目开始编辑；空着提交就去掉
+void NoteWin::BeginInsert(int at, int level)
+{
+    CommitEdit(true);
+    if (d->collapsed) Expand();
+    at = Clamp(at, 0, d->items.n);
+    NoteItem it;
+    it.level = level;
+    d->items.Insert(at, it);
+    NormalizeItems(d->items);
+    RevealItem(at);
+    BeginEdit(at);
+    editFresh = true;
+}
+
+// =====================================================================
+// 索引（gopan doc/39 九）
+// =====================================================================
+void NoteWin::OpenLink(int i)
+{
+    if (i < 0 || i >= d->items.n || !d->items[i].note.n) return;
+    Str id = d->items[i].note;
+    if (g_app->OpenLinked(this, id)) return;
+    // 找不到（别的电脑上删掉了、回收站也清了）：问要不要改成普通文字
+    Str title = d->items[i].text;
+    if (!Wnd::Ask(win, Str(L"找不到这张便签"), L"「" + title + L"」可能在别的电脑上删掉了。\n把这一条改成普通文字？")) return;
+    if (i < d->items.n && d->items[i].note == id) UnlinkItem(i);
+}
+
+void NoteWin::LinkItem(int i, NoteWin* target)
+{
+    if (!target || target == this || i < 0 || i > d->items.n) return;
+    CommitEdit(true);
+    BeginChange();
+    if (i == d->items.n)
+    {
+        NoteItem it;
+        d->items.Push(it);
+    }
+    NoteItem& it = d->items[i];
+    it.note = target->d->id;
+    it.text = target->d->title; // 存一份标题：旧版本、找不到时显示它
+    it.image = Str();
+    Save();
+    EndChange();
+    Render();
+}
+
+void NoteWin::UnlinkItem(int i)
+{
+    if (i < 0 || i >= d->items.n || !d->items[i].note.n) return;
+    BeginChange();
+    NoteWin* t = LinkTarget(d->items[i]);
+    if (t) d->items[i].text = t->d->title;
+    d->items[i].note = Str();
+    Save();
+    EndChange();
+    Render();
+}
+
+// 转成便签：新便签的标题是这一条的文字（第一行），子项跟过去（升到顶层）；这一条换成指向它的链接
+void NoteWin::ConvertToNote(int i)
+{
+    if (i < 0 || i >= d->items.n || d->items[i].note.n) return;
+    CommitEdit(true);
+    Str title = d->items[i].text.Replace(L"\r", L"");
+    int nl = title.Find(L"\n");
+    if (nl >= 0) title.Truncate(nl);
+    title = title.Trim();
+    if (!title.n) return;
+    int e = SubtreeEnd(d->items, i), base = d->items[i].level + 1;
+    Vec<NoteItem> kids;
+    for (int j = i + 1; j < e; j++)
+    {
+        NoteItem k = d->items[j];
+        k.level = Max(0, k.level - base);
+        kids.Push(k);
+    }
+    NoteWin* w = g_app->CreateNoteWith(this, title, kids);
+    if (!w) return;
+    BeginChange();
+    for (int j = e - 1; j > i; j--) d->items.RemoveAt(j);
+    NoteItem& it = d->items[i];
+    it.note = w->d->id;
+    it.text = w->d->title;
+    it.fold = false;
+    Save();
+    EndChange();
+    Render();
 }
 
 // =====================================================================
@@ -693,8 +1028,11 @@ static int CharClass(wchar_t c)
 void NoteWin::BeginEdit(int index)
 {
     CommitEdit(true);
+    if (index >= 0 && index < d->items.n && d->items[index].note.n) return; // 索引条目不改文字（显示的是那张便签现在的标题）
     if (d->collapsed) Expand();
     editIndex = index;
+    editFresh = false;
+    if (index == d->items.n) newLevel = 0;
     editOrig = index == TitleIndex ? d->title : index >= 0 && index < d->items.n ? d->items[index].text : Str();
     editText = editOrig;
     caret = anchor = editText.n;
@@ -1006,14 +1344,30 @@ bool NoteWin::EditKey(int vk, int mods)
             return true;
         }
         {
-            // 新增的条目按 Enter 后接着写下一条；空着按 Enter 就结束
+            // 新增的条目按 Enter 后接着写下一条（同一级）；空着按 Enter 就结束
             bool continueAdding = editIndex == d->items.n && editText.Trim().n > 0;
+            bool continueInsert = editFresh && editIndex >= 0 && editIndex < d->items.n && editText.Trim().n > 0;
+            int at = editIndex + 1, lv = continueInsert ? d->items[editIndex].level : newLevel;
             CommitEdit(true);
-            if (continueAdding) BeginEdit(d->items.n);
+            if (continueAdding) { BeginEdit(d->items.n); newLevel = lv; EditUpdated(); }
+            else if (continueInsert) BeginInsert(at, lv);
         }
         return true;
     case KeyEscape: CommitEdit(false); return true;
-    case KeyTab: return true;
+    case KeyTab:
+        // Tab 缩进、Shift+Tab 取消缩进（子级，gopan doc/39 九）
+        if (editIndex == d->items.n)
+        {
+            int maxL = d->items.n ? Min(d->items[d->items.n - 1].level + 1, MaxLevel) : 0;
+            newLevel = Clamp(newLevel + (shift ? -1 : 1), 0, maxL);
+            EditUpdated();
+        }
+        else if (editIndex >= 0 && editIndex < d->items.n && CanShift(editIndex, shift ? -1 : 1))
+        {
+            ShiftItem(editIndex, shift ? -1 : 1);
+            EditUpdated();
+        }
+        return true;
     }
     if (ctrl)
     {
@@ -1117,10 +1471,27 @@ void NoteWin::CommitEdit(bool save)
     if (idx == TitleIndex) text = text.Replace(L"\n", L" ").Trim();
     editIndex = NotEditing;
     editSelecting = false;
+    bool fresh = editFresh;
+    editFresh = false;
     Wnd::KillTimer(win, TimerCaret);
     Wnd::ImeDetach(win);
     editUndo.Clear();
     editRedo.Clear();
+    // 「添加子项」插进去的空条目：取消或空着提交就直接去掉（不进回收站）
+    NoteItem freshItem;
+    if (fresh && idx >= 0 && idx < d->items.n && d->items[idx].Blank())
+    {
+        freshItem = d->items[idx];
+        if (!save || !text.Trim().n)
+        {
+            d->items.RemoveAt(idx);
+            NormalizeItems(d->items);
+            Render();
+            SendToBottom();
+            return;
+        }
+    }
+    else fresh = false;
     if (pendingReload && changeDepth == 0)
     {
         // 编辑期间别处改了这张便签：先换成外部内容，再把这次编辑合进去
@@ -1128,7 +1499,12 @@ void NoteWin::CommitEdit(bool save)
         pendingReload = nullptr;
         ApplyExternal(pr);
         delete pr;
-        if (idx >= 0 && (idx >= d->items.n || d->items[idx].text != editOrig) && !editOrig.Empty())
+        if (fresh)
+        {
+            idx = Clamp(idx, 0, d->items.n); // 插进去的新条目：放回差不多的位置
+            d->items.Insert(idx, freshItem);
+        }
+        else if (idx >= 0 && (idx >= d->items.n || d->items[idx].text != editOrig) && !editOrig.Empty())
         {
             int found = -1;
             for (int i = 0; i < d->items.n; i++) if (d->items[i].text == editOrig) { found = i; break; }
@@ -1143,14 +1519,17 @@ void NoteWin::CommitEdit(bool save)
         {
             if (text.Trim().n) d->items[idx].text = text;
             else if (d->items[idx].image.n) d->items[idx].text = Str(); // 带图的条目：只是去掉说明文字
-            else TrashItemAt(idx); // 清空文字 = 删除，进回收站
+            else TrashBlock(idx); // 清空文字 = 删除（连子项），进回收站
         }
         else if (text.Trim().n)
         {
             NoteItem it;
             it.text = text;
+            it.level = Min(newLevel, d->items.n ? d->items[d->items.n - 1].level + 1 : 0);
             d->items.Push(it);
+            RevealItem(d->items.n - 1);
         }
+        NormalizeItems(d->items);
         Save();
         EndChange();
     }
@@ -1167,11 +1546,9 @@ bool NoteWin::TryOpenLink(float xd, float yd)
     if (idx < 0 || idx >= d->items.n) return false;
     const RowInfo* row = nullptr;
     for (int i = 0; i < rows.n; i++) if (rows[i].index == idx) row = &rows[i];
-    if (!row) return false;
-    float cw;
-    Wnd::ClientSize(win, &cw, nullptr);
+    if (!row || d->items[idx].note.n) return false; // 索引条目走 OpenLink
     NoteFont fb = MakeFormat((float)d->fontSize, d->fontWeight, true);
-    TextLayout* l = ItemLayout(d, d->items[idx], fb, ItemTextWidth(d, d->items[idx], cw - PadX - row->textLeft), false);
+    TextLayout* l = ItemLayout(d, d->items[idx], fb, row->textW, false);
     bool inside = false;
     int at = 0;
     Gfx::HitPoint(l, xd - row->textLeft, yd + scrollY - row->top, &inside, &at);
@@ -1255,29 +1632,48 @@ void NoteWin::OnLButtonDown(float xd, float yd, bool dbl, int mods)
         for (int i = 0; i < rows.n; i++) if (rows[i].index == idx) row = &rows[i];
         if (row)
         {
+            float yc = yd + scrollY;
+            bool firstLine = yc < row->top + LineH(d);
             // 左边距是拖动手柄，提醒标签点了改提醒
-            if (xd < PadX && !dbl) { BeginReorder(idx); return; }
-            if (row->chipLeft > 0 && xd >= row->chipLeft && xd < row->chipLeft + ChipWidth(d, d->items[idx]) &&
-                yd + scrollY < row->top + LineH(d) && !dbl)
+            if (xd < PadX && !dbl) { BeginReorder(idx, xd); return; }
+            // 折叠箭头、收起时的子项计数：收起 / 展开子项
+            if (((row->chevLeft > 0 && xd >= row->chevLeft && xd < row->chevLeft + row->chevW) ||
+                 (row->badgeRight > 0 && xd >= row->badgeLeft && xd < row->badgeRight)) && firstLine)
+            {
+                if (!dbl) ToggleFold(idx);
+                return;
+            }
+            if (row->chipLeft > 0 && xd >= row->chipLeft && xd < row->chipLeft + ChipWidth(d, d->items[idx]) && firstLine && !dbl)
             {
                 EditReminder(idx);
                 return;
             }
-            if (d->checkboxes && xd >= PadX && xd < PadX + CheckColW(d) && !dbl)
+            // 勾选框：连子项一起勾 / 取消
+            if (d->checkboxes && xd >= row->boxLeft && xd < row->boxLeft + CheckColW(d) && !dbl)
             {
                 BeginChange();
-                d->items[idx].done = !d->items[idx].done;
+                SetDone(idx, !d->items[idx].done);
                 EndChange();
                 Save();
                 Render();
                 return;
             }
             // 点图片：用系统的看图程序打开（双击还是改说明文字）
-            float yc = yd + scrollY;
             if (!dbl && row->imgRight > 0 && xd >= row->imgLeft && xd < row->imgRight && yc >= row->imgTop && yc < row->imgBottom)
             {
                 Str path = Store::ImagePath(d->items[idx].image);
                 if (FileExists(path.c())) Wnd::OpenUrl(path);
+                return;
+            }
+            // 索引条目：单击打开那张便签；按住拖动还是挪窗口
+            if (d->items[idx].note.n && xd >= row->textLeft)
+            {
+                if (dbl) return;
+                RectI before = Wnd::ScreenBounds(win);
+                Wnd::DragMove(win);
+                RectI after = Wnd::ScreenBounds(win);
+                if (Abs(after.left - before.left) < 3 && Abs(after.top - before.top) < 3) OpenLink(idx);
+                else { SaveLayout(); SendToBottom(); }
                 return;
             }
         }
@@ -1500,10 +1896,35 @@ void NoteWin::SnapCapsule()
     if (changed) Render();
 }
 
-void NoteWin::ScheduleCapsuleHide()
+void NoteWin::ScheduleCapsuleHide(int ms)
 {
     if (!d->collapsed) return;
-    Wnd::SetTimer(win, TimerHide, 700);
+    Wnd::SetTimer(win, TimerHide, ms);
+}
+
+// 胶囊和预览卡片之间隔着一道缝（RenderPreview 里的 off）：鼠标从胶囊挪到卡片上要经过它
+bool CapsuleGapHit(const RectI& a, const RectI& b, PointI p)
+{
+    int x0, x1, y0, y1;
+    if (a.right <= b.left || b.right <= a.left) // 左右排着：缝是中间那一竖条
+    {
+        x0 = Min(a.right, b.right); x1 = Max(a.left, b.left);
+        y0 = Min(a.top, b.top); y1 = Max(a.bottom, b.bottom);
+    }
+    else if (a.bottom <= b.top || b.bottom <= a.top) // 上下排着：中间那一横条
+    {
+        y0 = Min(a.bottom, b.bottom); y1 = Max(a.top, b.top);
+        x0 = Min(a.left, b.left); x1 = Max(a.right, b.right);
+    }
+    else return false; // 叠在一起，没有缝
+    return p.x >= x0 && p.x < x1 && p.y >= y0 && p.y < y1;
+}
+
+bool NoteWin::TestPreviewAt(PointI p) const
+{
+    if (!preview || !Wnd::IsVisible(preview)) return false;
+    RectI r = Wnd::ScreenBounds(preview);
+    return p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom;
 }
 
 bool NoteWin::OtherScreenAt(int x, int y) const { return Wnd::OnScreen(x, y); }
@@ -1515,9 +1936,19 @@ void NoteWin::OnHideTimer()
     RectI r = Wnd::ScreenBounds(win);
     auto in = [](const RectI& a, PointI p) { return p.x >= a.left && p.x < a.right && p.y >= a.top && p.y < a.bottom; };
     bool overMe = in(r, pt);
-    bool overPreview = false;
-    if (preview && Wnd::IsVisible(preview)) overPreview = in(Wnd::ScreenBounds(preview), pt);
-    if (!d->collapsed || overMe || overPreview || peeking) { if (d->collapsed && (overMe || overPreview)) ScheduleCapsuleHide(); return; }
+    bool overPreview = false, inGap = false;
+    if (preview && Wnd::IsVisible(preview))
+    {
+        RectI pr = Wnd::ScreenBounds(preview);
+        overPreview = in(pr, pt);
+        inGap = !overMe && !overPreview && CapsuleGapHit(r, pr, pt);
+    }
+    if (!d->collapsed || overMe || overPreview || inGap || peeking)
+    {
+        // 还在胶囊或卡片上（离开的消息可能漏了）：隔一会儿再看；在两者之间的缝里：很快再看，出了缝就收
+        if (d->collapsed && (overMe || overPreview || inGap)) ScheduleCapsuleHide(inGap ? 30 : 700);
+        return;
+    }
     ClosePreview();
     if (capHidden || !(dockL || dockR || dockT || dockB)) return;
     RectI wa = WorkAreaPx();
@@ -1587,15 +2018,21 @@ void NoteWin::RenderPreview()
         ls.Push(l);
         h += LayoutHeight(l);
     }
+    // 子级：按层级缩进，收起的子项不画（父项右边写子项计数）
+    Vec<int> shown;
+    float indW = d->checkboxes ? CheckColW(d) : R0(fs * 1.2f); // 有勾选框时子项的勾选框对齐父项的文字（和便签里一样）
     for (int i = 0; i < d->items.n; i++)
     {
         const NoteItem& it = d->items[i];
-        float chip = ChipWidth(d, it);
-        float avail = maxW - 2 * padX - markW - (chip > 0 ? chip + 8 : 0);
+        float ind = it.level * indW;
+        float right = ChipWidth(d, it) + RightExtra(d, i);
+        float avail = maxW - 2 * padX - ind - markW - (right > 0 ? right + 8 : 0);
         TextLayout* l = ItemLayout(d, it, fb, avail, false, true);
-        contentW = Max(contentW, Min(LayoutWidth(l), avail) + markW + (chip > 0 ? chip + 8 : 0));
+        contentW = Max(contentW, Min(LayoutWidth(l), avail) + ind + markW + (right > 0 ? right + 8 : 0));
         ls.Push(l);
+        shown.Push(i);
         h += Max(lineH, LayoutHeight(l)) + gap;
+        if (it.fold) i = SubtreeEnd(d->items, i) - 1;
     }
     float W = R0(contentW + 2 * padX), H = R0(Min(h - gap + padB, maxH));
     int pw = (int)(W * S + 0.99f), ph = (int)(H * S + 0.99f);
@@ -1611,16 +2048,39 @@ void NoteWin::RenderPreview()
         for (int i = 0; i < ls.n; i++)
         {
             if (d->items.n == 0) { Gfx::Draw(rt, ls[i], padX, y, Argb(d->textColor, 0.55f)); break; }
-            const NoteItem& it = d->items[i];
+            int idx = shown[i];
+            const NoteItem& it = d->items[idx];
             bool done = d->checkboxes && it.done;
+            float x0 = padX + it.level * indW;
             if (d->checkboxes)
             {
                 float size = CheckSize(d);
-                DrawCheck(rt, d, padX, y + (lineH - size) / 2, size, it.done, false, 1);
+                DrawCheck(rt, d, x0, y + (lineH - size) / 2, size, it.done, false, 1);
             }
-            else Ui::Circle(rt, padX + 4, y + lineH / 2, 2.5f, Argb(d->textColor, 0.55f));
-            Gfx::Draw(rt, ls[i], padX + markW, y, Argb(d->textColor, done ? 0.45f : 1.f));
-            if (it.hasRemind) DrawChip(rt, d, it, W - padX - ChipWidth(d, it), y + (lineH - ChipH(d)) / 2, done ? 0.5f : 1.f);
+            else Ui::Circle(rt, x0 + 4, y + lineH / 2, 2.5f, Argb(d->textColor, 0.55f));
+            Gfx::Draw(rt, ls[i], x0 + markW, y, Argb(d->textColor, done ? 0.45f : 1.f));
+            float rx = W - padX;
+            if (it.hasRemind)
+            {
+                rx -= ChipWidth(d, it);
+                DrawChip(rt, d, it, rx, y + (lineH - ChipH(d)) / 2, done ? 0.5f : 1.f);
+                rx -= 6;
+            }
+            if (it.note.n)
+            {
+                rx -= LinkIconW(d);
+                Ui::Icon(rt, 0xE8A7, rx + LinkIconW(d) / 2, y + lineH / 2, ChipFont(d), Argb(d->textColor, 0.7f));
+                rx -= 2;
+            }
+            Str badge;
+            bool due = false;
+            if (FoldBadge(d, idx, &badge, &due))
+            {
+                float bw = BadgeWidth(d, badge), bh = ChipH(d), by = y + (lineH - bh) / 2;
+                u32 c = due ? DueColor : d->textColor;
+                Ui::Fill(rt, RectF(rx - bw, by, rx, by + bh), bh / 2, Argb(c, due ? 0.22f : 0.12f));
+                Ui::Text(rt, badge, RectF(rx - bw, by, rx, by + bh), ChipFont(d), 600, Argb(c, due ? 1.f : 0.8f), Ui::Center);
+            }
             y += Max(lineH, LayoutHeight(ls[i])) + gap;
         }
         Gfx::PopClip(rt);
@@ -1657,7 +2117,7 @@ bool NoteWin::OnPreviewEvent(const Event& e)
         return true;
     case EvMouseLeave:
         previewHover = false;
-        ScheduleCapsuleHide();
+        OnHideTimer(); // 移开就收，和移上去弹出一样不等
         return true;
     }
     return false;
@@ -1672,6 +2132,8 @@ enum
     CmdFold, CmdChecks, CmdModeDesktop, CmdModeTopmost, CmdModeNormal, CmdShadow, CmdOpacity, CmdFontSize,
     CmdNewNote, CmdDeleteNote, CmdTrash, CmdSettings, CmdExit, CmdHide, CmdManage, CmdRename, CmdShow, CmdLocate, CmdQuickTarget,
     CmdAddImage, CmdPasteImage, CmdOpenImage,
+    CmdIndent, CmdOutdent, CmdAddChild, CmdToggleFold, CmdOpenLink, CmdUnlink, CmdConvert,
+    CmdLinkTo = 400, CmdAddLink = 500, // + g_app->notes 里的序号（最多 100 张）
     CmdWeight = 100, CmdTextColor = 200, CmdTextColorCustom = 220, CmdBgColor = 300, CmdBgColorCustom = 320
 };
 static const u32 TextColors[] = { DefaultTextColor, 0xF5F5F5, 0x222222, 0xF2C94C, 0xF08A3C, 0xE55B5B, 0x6CC27A, 0x5BA8E5 };
@@ -1773,18 +2235,52 @@ void NoteWin::OnContextMenu(int sx, int sy)
     if (onItem)
     {
         const NoteItem& it = d->items[target];
-        Str t = it.text.Replace(L"\r", L"").Replace(L"\n", L" ").Trim();
+        Str t = ShownText(it).Replace(L"\r", L"").Replace(L"\n", L" ").Trim();
         m.Header(t.n ? t : Str(it.image.n ? L"[图片]" : L"（空白条目）"));
+        if (it.note.n)
+        {
+            m.Item(CmdOpenLink, L"打开这张便签", 0xE8A7);
+            m.Item(CmdUnlink, L"取消链接（改成普通文字）", 0xE71B);
+        }
         if (it.image.n) m.Item(CmdOpenImage, L"打开图片", 0xEB9F);
         m.Item(CmdRemind, it.hasRemind ? L"修改提醒…" : L"设置提醒…", 0xEA8F);
         if (it.hasRemind) m.Item(CmdUnremind, L"取消提醒", 0xE7ED);
-        if (target > 0) m.Item(CmdUp, L"上移", 0xE74A);
-        if (target < d->items.n - 1) m.Item(CmdDown, L"下移", 0xE74B);
-        m.Item(CmdDelete, L"删除这一条", 0xE74D);
+        // 子级（gopan doc/39 九）
+        bool kids = HasChildren(d->items, target);
+        if (kids) m.Item(CmdToggleFold, it.fold ? L"展开子项" : L"收起子项", it.fold ? 0xE70D : 0xE76C);
+        if (it.level < MaxLevel) m.Item(CmdAddChild, L"添加子项", 0xE710);
+        if (CanShift(target, 1)) m.Item(CmdIndent, L"缩进", 0xE291, L"Tab");
+        if (CanShift(target, -1)) m.Item(CmdOutdent, L"取消缩进", 0xE290, L"Shift+Tab");
+        if (SiblingBefore(target) >= 0) m.Item(CmdUp, L"上移", 0xE74A);
+        if (SiblingAfter(target) >= 0) m.Item(CmdDown, L"下移", 0xE74B);
+        // 索引：这一条链接到别的便签 / 拆成一张新便签
+        if (!it.note.n)
+        {
+            Ui::Menu* links = nullptr;
+            for (int i = 0; i < g_app->notes.n && i < 100; i++)
+            {
+                NoteWin* w = g_app->notes[i];
+                if (w == this || w->deleted) continue;
+                if (!links) links = m.Sub(L"链接到便签", 0xE71B);
+                links->Item(CmdLinkTo + i, w->d->title.c(), w->d->hidden ? 0xED1A : 0);
+            }
+            if (it.text.Trim().n) m.Item(CmdConvert, kids ? L"转成便签（子项一起带过去）" : L"转成便签", 0xE70B);
+        }
+        m.Item(CmdDelete, kids ? L"删除这一条（连同子项）" : L"删除这一条", 0xE74D);
         m.Sep();
     }
     m.Item(CmdAdd, L"新增一条", 0xE710);
     m.Item(CmdAddImage, L"添加图片…", 0xEB9F);
+    {
+        Ui::Menu* links = nullptr;
+        for (int i = 0; i < g_app->notes.n && i < 100; i++)
+        {
+            NoteWin* w = g_app->notes[i];
+            if (w == this || w->deleted) continue;
+            if (!links) links = m.Sub(L"添加便签链接", 0xE71B);
+            links->Item(CmdAddLink + i, w->d->title.c(), w->d->hidden ? 0xED1A : 0);
+        }
+    }
     if (Wnd::ClipboardHasImage()) m.Item(CmdPasteImage, L"粘贴图片", 0xE77F, L"Ctrl+V");
     bool anyDone = false;
     for (int i = 0; i < d->items.n; i++) if (d->items[i].done) anyDone = true;
@@ -1859,6 +2355,21 @@ void NoteWin::RunCommand(int cmd, int target)
         return;
     }
     case CmdPasteImage: Expand(); PasteImage(); return;
+    }
+    if (cmd >= CmdLinkTo && cmd < CmdLinkTo + 100)
+    {
+        int k = cmd - CmdLinkTo;
+        if (onItem && k < g_app->notes.n) LinkItem(target, g_app->notes[k]);
+        return;
+    }
+    if (cmd >= CmdAddLink && cmd < CmdAddLink + 100)
+    {
+        int k = cmd - CmdAddLink;
+        if (k < g_app->notes.n) { Expand(); LinkItem(d->items.n, g_app->notes[k]); }
+        return;
+    }
+    switch (cmd)
+    {
     case CmdOpenImage:
         if (onItem)
         {
@@ -1868,6 +2379,16 @@ void NoteWin::RunCommand(int cmd, int target)
         return;
     case CmdRemind: if (onItem) EditReminder(target); return;
     case CmdFold: if (d->collapsed) Expand(); else Collapse(); return;
+    // 子级、索引（gopan doc/39 九）
+    case CmdToggleFold: if (onItem) ToggleFold(target); return;
+    case CmdIndent: if (onItem) ShiftItem(target, 1); return;
+    case CmdOutdent: if (onItem) ShiftItem(target, -1); return;
+    case CmdAddChild:
+        if (onItem && d->items[target].level < MaxLevel) BeginInsert(SubtreeEnd(d->items, target), d->items[target].level + 1);
+        return;
+    case CmdOpenLink: if (onItem) OpenLink(target); return;
+    case CmdUnlink: if (onItem) UnlinkItem(target); return;
+    case CmdConvert: if (onItem) ConvertToNote(target); return;
     case CmdTextColorCustom: PickColor(false); return;
     case CmdBgColorCustom: PickColor(true); return;
     }
@@ -1877,7 +2398,7 @@ void NoteWin::RunCommand(int cmd, int target)
     {
     case CmdUp: if (onItem) MoveItem(target, target - 1); break;
     case CmdDown: if (onItem) MoveItem(target, target + 1); break;
-    case CmdDelete: if (onItem) TrashItemAt(target); break;
+    case CmdDelete: if (onItem) TrashBlock(target); break;
     case CmdUnremind: if (onItem) { d->items[target].hasRemind = false; d->items[target].reminded = false; } break;
     case CmdClearDone: ClearDone(); break;
     case CmdChecks: d->checkboxes = !d->checkboxes; break;
@@ -2019,14 +2540,18 @@ int NoteWin::CursorAt(Window*, float xd, float yd)
             bool row = idx >= 0 && idx < d->items.n;
             const RowInfo* ri = nullptr;
             for (int i = 0; row && i < rows.n; i++) if (rows[i].index == idx) ri = &rows[i];
+            bool firstLine = ri && yd + scrollY < ri->top + LineH(d);
             if (row && xd < PadX) cur = CursorMove;
-            else if (row && d->checkboxes && xd >= PadX && xd < PadX + CheckColW(d)) cur = CursorHand;
-            else if (ri && ri->chipLeft > 0 && xd >= ri->chipLeft && yd + scrollY < ri->top + LineH(d)) cur = CursorHand;
+            else if (ri && d->checkboxes && xd >= ri->boxLeft && xd < ri->boxLeft + CheckColW(d)) cur = CursorHand;
+            else if (ri && firstLine && ri->chevLeft > 0 && xd >= ri->chevLeft && xd < ri->chevLeft + ri->chevW) cur = CursorHand;
+            else if (ri && firstLine && ri->badgeRight > 0 && xd >= ri->badgeLeft && xd < ri->badgeRight) cur = CursorHand;
+            else if (ri && ri->chipLeft > 0 && xd >= ri->chipLeft && firstLine) cur = CursorHand;
             else if (ri && ri->imgRight > 0 && xd >= ri->imgLeft && xd < ri->imgRight && yd + scrollY >= ri->imgTop && yd + scrollY < ri->imgBottom) cur = CursorHand;
+            else if (ri && d->items[idx].note.n && xd >= ri->textLeft) cur = CursorHand;
         }
         }
     }
-    else if (dragIndex >= 0) cur = CursorSizeNS;
+    else if (dragIndex >= 0) cur = CursorMove; // 上下挪位置、左右改层级
     return cur;
 }
 
@@ -2071,7 +2596,7 @@ bool NoteWin::OnEvent(Window* w, const Event& e)
         return true;
     case EvMouseMove:
     {
-        if (dragIndex >= 0) { OnReorderMove(e.y); return true; }
+        if (dragIndex >= 0) { OnReorderMove(e.x, e.y); return true; }
         if (editSelecting && Editing())
         {
             int pos = EditHit(e.x, e.y);
@@ -2105,7 +2630,7 @@ bool NoteWin::OnEvent(Window* w, const Event& e)
         hover = false;
         hoverRow = -1;
         hoverBtn = 0;
-        if (d->collapsed) ScheduleCapsuleHide();
+        if (d->collapsed) OnHideTimer(); // 移开就收（移到预览卡片上或两者之间的缝里不收），和移上去弹出一样不等
         else Render();
         return true;
     case EvWheel:
@@ -2247,7 +2772,7 @@ void NoteWin::TestBeginEdit(int index, const wchar_t* text)
 void NoteWin::TestMenuDelete(int index)
 {
     BeginChange();
-    TrashItemAt(index);
+    TrashBlock(index);
     Save();
     EndChange();
     Render();
@@ -2255,7 +2780,7 @@ void NoteWin::TestMenuDelete(int index)
 void NoteWin::TestToggleDone(int index)
 {
     BeginChange();
-    d->items[index].done = !d->items[index].done;
+    SetDone(index, !d->items[index].done);
     EndChange();
     Save();
 }
@@ -2264,11 +2789,33 @@ bool NoteWin::TestCheckPoint(int index, float* x, float* y)
     for (int i = 0; i < rows.n; i++)
         if (rows[i].index == index)
         {
-            *x = PadX + CheckSize(d) / 2;
+            *x = rows[i].boxLeft + CheckSize(d) / 2;
             *y = rows[i].top - scrollY + LineH(d) / 2;
             return d->checkboxes;
         }
     return false;
+}
+bool NoteWin::TestRowBox(int index, float* boxLeft, float* chevLeft, float* y) const
+{
+    for (int i = 0; i < rows.n; i++)
+        if (rows[i].index == index)
+        {
+            *boxLeft = rows[i].boxLeft;
+            *chevLeft = rows[i].chevLeft;
+            *y = rows[i].top - scrollY + LineH(d) / 2;
+            return true;
+        }
+    return false;
+}
+void NoteWin::TestDrag(int index, float dx, float dy)
+{
+    float bx, cx, y;
+    if (!TestRowBox(index, &bx, &cx, &y)) return;
+    BeginReorder(index, 10);
+    // 分几步挪，像真的拖动一样一行一行越过去
+    int steps = 1 + (int)(Abs(dy) / (LineH(d) * 0.5f));
+    for (int k = 1; k <= steps; k++) OnReorderMove(10 + dx * k / steps, y + dy * k / steps);
+    EndReorder();
 }
 
 void NoteWin::TestSetRemind(int index, Time t, int repeat)

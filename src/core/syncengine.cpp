@@ -201,13 +201,16 @@ static JVal* JClone(const JVal* v)
     return c;
 }
 
-// 条目按文字认（条目没有 id）；重复的文字认第一条。带图的条目文字可能为空，连图片文件名一起认
+// 条目按文字认（条目没有 id）；重复的文字认第一条。带图的条目文字可能为空，连图片文件名一起认；
+// 索引条目（gopan doc/39 九）连指向的便签 id 一起认（两张都叫 ToDo 的便签不算同一条）
 static Str ItemKey(const JVal* it)
 {
     if (!it || it->t != JObj) return JText(it);
     Str k = it->Str_(L"text", L"");
     Str img = it->Str_(L"image", L"");
     if (img.n) { k.Ch(1); k += img; }
+    Str note = it->Str_(L"note", L"");
+    if (note.n) { k.Ch(2); k += note; }
     return k;
 }
 static int FindItem(const Vec<JVal*>& list, const Str& key)
