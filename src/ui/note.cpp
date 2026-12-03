@@ -106,8 +106,7 @@ static Str ItemDisplay(const NoteItem& it, int* tagStart)
 }
 
 // withTag：把提醒时间接在文字后面（悬停预览用；便签本身画成右侧的标签）
-// imgTag：带图的条目前面加「[图片]」（悬停预览里不画图）
-static TextLayout* ItemLayout(const NoteData* d, const NoteItem& it, NoteFont f, float width, bool withTag, bool imgTag = false)
+static TextLayout* ItemLayout(const NoteData* d, const NoteItem& it, NoteFont f, float width, bool withTag)
 {
     int tag = -1;
     bool dead = false;
@@ -120,13 +119,6 @@ static TextLayout* ItemLayout(const NoteData* d, const NoteItem& it, NoteFont f,
         s = ItemDisplay(t, &tag);
     }
     int pre = 0;
-    if (imgTag && it.image.n)
-    {
-        Str p(shown.n ? L"[图片] " : L"[图片]");
-        pre = p.n;
-        s = p + s;
-        if (tag >= 0) tag += pre;
-    }
     TextLayout* l = MakeLayout(s, f, width, LineH(d));
     if (!l) return nullptr;
     if (it.note.n) { if (!dead) Gfx::SetUnderline(l, pre, shown.n); } // 索引条目整条是链接
@@ -188,17 +180,8 @@ static void DrawLayout(Painter* rt, float x, float y, TextLayout* l, u32 color, 
 // =====================================================================
 // 创建、销毁
 // =====================================================================
+// TimerHide：胶囊到时间缩进屏幕边里；临时展开着时是「看一眼该不该收」
 enum { TimerHide = 1, TimerSlide = 2, TimerCaret = 4, TimerFlash = 5 };
-
-// 胶囊的悬停预览：单独一个弹出窗口
-struct NotePreview : WinHandler
-{
-    NoteWin* n;
-    explicit NotePreview(NoteWin* note) : n(note) {}
-    void Paint(Window*, Painter*, float, float) override {}
-    int CursorAt(Window*, float, float) override { return CursorHand; }
-    bool OnEvent(Window*, const Event& e) override { return n->OnPreviewEvent(e); }
-};
 
 bool NoteWin::debugNoFocus = false;
 NoteWin::NoteWin(NoteData* data) : d(data) {}
@@ -209,7 +192,6 @@ NoteWin::~NoteWin()
     for (int i = 0; i < undo.n; i++) delete undo[i];
     for (int i = 0; i < redo.n; i++) delete redo[i];
     delete pending;
-    delete previewHandler;
 }
 
 
@@ -230,7 +212,6 @@ void NoteWin::Create()
 void NoteWin::Destroy()
 {
     CommitEdit(true);
-    ClosePreview();
     if (win)
     {
         SaveLayout();
@@ -238,6 +219,7 @@ void NoteWin::Destroy()
         win = nullptr;
         Wnd::Destroy(w);
     }
+    opened = false;
 }
 
 // =====================================================================
@@ -333,7 +315,7 @@ void NoteWin::Render()
 {
     if (!win) return;
     Wnd::SetTitle(win, d->title);
-    if (d->collapsed)
+    if (Capsule())
     {
         // ---- 胶囊：标题 + 未完成条数的小圆标 ----
         float S = Scale();
@@ -368,7 +350,6 @@ void NoteWin::Render()
         }
         Wnd::EndPaint(win);
         Gfx::Free(lt);
-        if (preview && Wnd::IsVisible(preview)) RenderPreview();
         return;
     }
     float S = Scale();
@@ -405,7 +386,8 @@ void NoteWin::Render()
         }
         else DrawLayout(rt, left, y + (titleH - LayoutHeight(lt)) / 2, lt, fg, d->shadow);
         float tcy = y + titleH / 2;
-        static const wchar_t glyphs[3] = { 0xE710, 0xE712, 0xE73F };
+        // 第三个：折叠成胶囊；临时展开着时是「固定展开」（图钉）
+        const wchar_t glyphs[3] = { 0xE710, 0xE712, (wchar_t)(opened ? 0xE840 : 0xE73F) };
         for (int k = 0; k < 3; k++)
         {
             float bx = tbRight - (3 - k) * btn - (2 - k) * btnGap;
@@ -561,7 +543,7 @@ int NoteWin::HitRow(float yDip) const
 // WMSZ_*: 1 左 2 右 3 上 4 左上 5 右上 6 下 7 左下 8 右下
 int NoteWin::HitEdge(float x, float y) const
 {
-    if (d->collapsed) return 0;
+    if (Capsule()) return 0;
     float W, H;
     Wnd::ClientSize(win, &W, &H);
     const float e = 8;
@@ -917,13 +899,14 @@ void NoteWin::EndReorder()
     EndChange();
     Render();
     SendToBottom();
+    RequestClose();
 }
 
 // 「添加子项」：在 at 处放一条空的新条目开始编辑；空着提交就去掉
 void NoteWin::BeginInsert(int at, int level)
 {
     CommitEdit(true);
-    if (d->collapsed) Expand();
+    if (Capsule()) Expand(); // 临时展开着的不固定下来
     at = Clamp(at, 0, d->items.n);
     NoteItem it;
     it.level = level;
@@ -1029,7 +1012,7 @@ void NoteWin::BeginEdit(int index)
 {
     CommitEdit(true);
     if (index >= 0 && index < d->items.n && d->items[index].note.n) return; // 索引条目不改文字（显示的是那张便签现在的标题）
-    if (d->collapsed) Expand();
+    if (Capsule()) Expand(); // 临时展开着的不固定下来，编辑完、鼠标不在上面就收回去
     editIndex = index;
     editFresh = false;
     if (index == d->items.n) newLevel = 0;
@@ -1471,6 +1454,7 @@ void NoteWin::CommitEdit(bool save)
     if (idx == TitleIndex) text = text.Replace(L"\n", L" ").Trim();
     editIndex = NotEditing;
     editSelecting = false;
+    RequestClose(); // 临时展开着：编辑完了，鼠标不在上面就收回去
     bool fresh = editFresh;
     editFresh = false;
     Wnd::KillTimer(win, TimerCaret);
@@ -1570,10 +1554,9 @@ bool NoteWin::TryOpenLink(float xd, float yd)
 // =====================================================================
 void NoteWin::OnLButtonDown(float xd, float yd, bool dbl, int mods)
 {
-    if (d->collapsed)
+    if (Capsule())
     {
-        // 胶囊：按住拖动；没拖动就是单击，展开
-        ClosePreview();
+        // 胶囊（一般悬停时已经展开了；刚点了折叠、鼠标还没移开时会点到这里）：按住拖动；没拖动就是单击，展开
         Wnd::KillTimer(win, TimerSlide);
         sliding = false;
         if (capHidden) { Wnd::Move(win, dockedX, dockedY); capHidden = false; }
@@ -1611,9 +1594,9 @@ void NoteWin::OnLButtonDown(float xd, float yd, bool dbl, int mods)
         CommitEdit(true);
         return;
     }
-    Wnd::Focus(win);
+    if (!opened) Wnd::Focus(win); // 临时展开时不抢焦点（给焦点会把窗口激活）
     if ((mods & ModCtrl) && TryOpenLink(xd, yd)) return;
-    // 标题栏按钮：新增、菜单、折叠
+    // 标题栏按钮：新增、菜单、折叠（临时展开时是固定展开）
     switch (HitToolbar(xd, yd))
     {
     case 1: BeginEdit(d->items.n); return;
@@ -1623,7 +1606,7 @@ void NoteWin::OnLButtonDown(float xd, float yd, bool dbl, int mods)
         OnContextMenu(p.x, p.y);
         return;
     }
-    case 3: Collapse(); return;
+    case 3: if (opened) Expand(); else Collapse(); return;
     }
     int idx = HitRow(yd);
     if (idx >= 0 && idx < d->items.n)
@@ -1694,7 +1677,7 @@ void NoteWin::OnLButtonDown(float xd, float yd, bool dbl, int mods)
 void NoteWin::ApplyMode()
 {
     if (!win) return;
-    Wnd::SetLevel(win, d->mode == ModeDesktop ? Wnd::LevelDesktop : d->mode == ModeNormal ? Wnd::LevelNormal : Wnd::LevelTopmost, peeking);
+    Wnd::SetLevel(win, d->mode == ModeDesktop ? Wnd::LevelDesktop : d->mode == ModeNormal ? Wnd::LevelNormal : Wnd::LevelTopmost, peeking || opened);
 }
 
 void NoteWin::SetMode(WinMode m)
@@ -1743,8 +1726,8 @@ void NoteWin::SendToBottom()
     if (win && KeepAtBottom(win)) Wnd::ToBottom(win);
 }
 
-// 置底模式下（非编辑时）始终压在其他窗口下面
-bool NoteWin::KeepAtBottom(Window*) { return d->mode == ModeDesktop && !Editing() && !peeking; }
+// 置底模式下（非编辑时）始终压在其他窗口下面；临时展开着时在最前面
+bool NoteWin::KeepAtBottom(Window*) { return d->mode == ModeDesktop && !Editing() && !peeking && !opened; }
 
 void NoteWin::BeginPeek()
 {
@@ -1760,7 +1743,8 @@ void NoteWin::EndPeek()
     peeking = false;
     CommitEdit(true);
     ApplyMode();
-    if (d->collapsed) ScheduleCapsuleHide();
+    if (opened) RequestClose();
+    else if (d->collapsed) ScheduleCapsuleHide();
 }
 
 // =====================================================================
@@ -1791,6 +1775,7 @@ void NoteWin::PlaceDefault()
 void NoteWin::BringOnScreen()
 {
     if (!win) return;
+    if (opened) CloseOpened();
     if (capHidden) { Wnd::Move(win, dockedX, dockedY); capHidden = false; }
     RectI r = Wnd::ScreenBounds(win), wa;
     bool visible = false;
@@ -1810,7 +1795,8 @@ void NoteWin::SaveLayout()
     // 跨缩放不同的屏拖动时，窗口像素可能还是旧屏的，反推出来会越拖越大
     RectI r = Wnd::ScreenBounds(win);
     d->hasPos = true;
-    if (capHidden) { d->x = dockedX; d->y = dockedY; }
+    if (opened) { d->x = alignR ? anchorX - capW : anchorX; d->y = alignB ? anchorY - capH : anchorY; } // 存的是收回去时胶囊的位置
+    else if (capHidden) { d->x = dockedX; d->y = dockedY; }
     else { d->x = r.left; d->y = r.top; }
     Save();
 }
@@ -1822,8 +1808,10 @@ RectI NoteWin::WorkAreaPx() const
 }
 
 // =====================================================================
-// 胶囊：折叠、吸边、贴边后自动缩进、悬停预览
+// 胶囊：折叠、吸边、贴边后自动缩进；悬停临时展开成便签，移开收回
 // =====================================================================
+static bool InRect(const RectI& r, PointI p) { return p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom; }
+
 void NoteWin::Collapse()
 {
     if (d->collapsed) return;
@@ -1841,6 +1829,8 @@ void NoteWin::Collapse()
     Wnd::Move(win, x, y);
     SnapCapsule();
     SaveLayout();
+    // 刚点了折叠，鼠标多半还在胶囊上：移开以前悬停不展开，不然一动又展开了
+    noHoverOpen = InRect(Wnd::ScreenBounds(win), Wnd::CursorScreen());
     ScheduleCapsuleHide();
 }
 
@@ -1851,6 +1841,7 @@ void NoteWin::EnterCollapsed()
     Render();
 }
 
+// 变回普通便签：胶囊在哪就从哪展开；临时展开着的就地固定下来
 void NoteWin::Expand()
 {
     if (!d->collapsed) return;
@@ -1858,30 +1849,140 @@ void NoteWin::Expand()
     Wnd::KillTimer(win, TimerHide);
     Wnd::KillTimer(win, TimerSlide);
     sliding = false;
-    ClosePreview();
+    noHoverOpen = false;
+    if (opened)
+    {
+        // 不再临时提到最前，回到这张便签的窗口模式
+        opened = false;
+        prevForeground = nullptr;
+        dockL = dockR = dockT = dockB = false;
+        d->collapsed = false;
+        ApplyMode();
+        Render();
+        SaveLayout();
+        return;
+    }
     if (capHidden) { Wnd::Move(win, dockedX, dockedY); capHidden = false; }
     // 贴在右/下边的胶囊，展开时朝屏幕里面展开
-    RectI wa = WorkAreaPx(), c = Wnd::ScreenBounds(win);
+    RectI c = Wnd::ScreenBounds(win);
     bool wasR = dockR, wasB = dockB;
     dockL = dockR = dockT = dockB = false;
     d->collapsed = false;
+    PlaceNear(c, wasR, wasB);
+    Render();
+    SaveLayout();
+}
+
+void NoteWin::PlaceNear(const RectI& c, bool right, bool bottom)
+{
+    RectI wa = WorkAreaPx();
     float S = Scale();
     int w = (int)(d->width * S + 0.5), h = (int)(d->height * S + 0.5);
-    int x = wasR ? c.right - w : c.left, y = wasB ? c.bottom - h : c.top;
+    int x = right ? c.right - w : c.left, y = bottom ? c.bottom - h : c.top;
     // 不跑出当前屏幕
     if (x + w > wa.right) x = wa.right - w;
     if (y + h > wa.bottom) y = wa.bottom - h;
     if (x < wa.left) x = wa.left;
     if (y < wa.top) y = wa.top;
     Wnd::Move(win, x, y);
+}
+
+// 悬停：胶囊临时展开成便签，能直接勾、编辑、右键；不存盘，收回去还是原来那个胶囊（CheckClose）
+void NoteWin::Open()
+{
+    if (!win || !Capsule()) return;
+    Wnd::KillTimer(win, TimerHide);
+    Wnd::KillTimer(win, TimerSlide);
+    sliding = false;
+    noHoverOpen = false;
+    if (capHidden) { Wnd::Move(win, dockedX, dockedY); capHidden = false; } // 缩进去的：直接从贴边的位置展开，不先滑出来
+    RectI c = Wnd::ScreenBounds(win);
+    capW = c.right - c.left;
+    capH = c.bottom - c.top;
+    alignR = dockR;
+    alignB = dockB;
+    anchorX = alignR ? c.right : c.left;
+    anchorY = alignB ? c.bottom : c.top;
+    prevForeground = Wnd::ForegroundNative();
+    opened = true;
+    Wnd::PeekToTop(win); // 置底的、被别的窗口挡着的也提到最前，收回时 ApplyMode 放回去
+    PlaceNear(c, alignR, alignB);
     Render();
-    SaveLayout();
+    openRect = Wnd::ScreenBounds(win);
+}
+
+// 临时展开着被拖动、改了大小：按现在的位置重新定收回时胶囊在哪（和折叠时一样，靠右 / 下边的贴过去）
+void NoteWin::Reanchor()
+{
+    RectI r = Wnd::ScreenBounds(win);
+    if (r.left == openRect.left && r.top == openRect.top && r.right == openRect.right && r.bottom == openRect.bottom) return;
+    openRect = r;
+    RectI wa = WorkAreaPx();
+    int snap = (int)(24 * Scale());
+    alignR = Abs(wa.right - r.right) < snap;
+    alignB = Abs(wa.bottom - r.bottom) < snap;
+    anchorX = alignR ? wa.right : r.left;
+    anchorY = alignB ? wa.bottom : r.top;
+}
+
+// 临时展开着，鼠标出了窗口但还在这一圈（DIP）里不收：便签边上就是工具按钮和缩放边框，划过头几个像素不算离开
+static const float CloseMargin = 8;
+
+bool NoteWin::TestNear(PointI p) const
+{
+    if (!win) return false;
+    RectI r = Wnd::ScreenBounds(win);
+    int m = (int)(CloseMargin * Scale() + 0.5f);
+    RectI rm = { r.left - m, r.top - m, r.right + m, r.bottom + m };
+    return InRect(rm, p);
+}
+
+void NoteWin::RequestClose()
+{
+    if (opened && win) Wnd::SetTimer(win, TimerHide, 10);
+}
+
+// 临时展开着：鼠标离开了（出了窗口外那一圈余量），手上也没有没做完的事，就收回胶囊。
+// 没做完的事：菜单、对话框、系统拖动开着；正在编辑（输入法候选窗在便签外面）；正在拖动排序、拖选文字
+void NoteWin::CheckClose()
+{
+    if (!opened || !win) return;
+    Wnd::KillTimer(win, TimerHide);
+    if (InNestedLoop()) { Wnd::SetTimer(win, TimerHide, 30); return; } // 等菜单、对话框、拖动结束
+    PointI pt = Wnd::CursorScreen();
+    if (InRect(Wnd::ScreenBounds(win), pt)) return;                     // 还在上面：离开时再看
+    if (TestNear(pt)) { Wnd::SetTimer(win, TimerHide, 30); return; }   // 在余量里：盯着，出去了就收
+    if (Editing() || dragIndex >= 0 || editSelecting) return;           // 做完时会再来看（RequestClose）
+    CloseOpened();
+}
+
+// 收回胶囊：回到展开前的位置（拖过就按拖到的地方），贴边的缩进去；展开后便签拿了前台的，还给原来的窗口
+void NoteWin::CloseOpened()
+{
+    if (!opened || !win) return;
+    Wnd::KillTimer(win, TimerHide);
+    void* back = prevForeground;
+    bool giveBack = back && back != Wnd::Native(win) && Wnd::IsForeground(win);
+    opened = false;
+    prevForeground = nullptr;
+    hover = false;
+    hoverRow = -1;
+    hoverBtn = 0;
+    Render(); // 画成胶囊，窗口跟着变小
+    RectI c = Wnd::ScreenBounds(win);
+    Wnd::Move(win, alignR ? anchorX - (c.right - c.left) : anchorX, alignB ? anchorY - (c.bottom - c.top) : anchorY);
+    SnapCapsule();
+    ApplyMode();
+    c = Wnd::ScreenBounds(win);
+    if (!d->hasPos || (int)d->x != c.left || (int)d->y != c.top) SaveLayout(); // 没挪过就不写文件
+    if (giveBack) Wnd::RestoreForeground(back);
+    TuckCapsule();
 }
 
 // 胶囊离屏幕边缘不到 24 DIP 就贴上去；跑出屏幕的部分拉回来；贴着的一侧改成直角
 void NoteWin::SnapCapsule()
 {
-    if (!d->collapsed || capHidden) return;
+    if (!Capsule() || capHidden) return;
     RectI wa = WorkAreaPx(), r = Wnd::ScreenBounds(win);
     int w = r.right - r.left, h = r.bottom - r.top, x = r.left, y = r.top;
     int snap = (int)(24 * Scale());
@@ -1898,33 +1999,8 @@ void NoteWin::SnapCapsule()
 
 void NoteWin::ScheduleCapsuleHide(int ms)
 {
-    if (!d->collapsed) return;
+    if (!Capsule()) return;
     Wnd::SetTimer(win, TimerHide, ms);
-}
-
-// 胶囊和预览卡片之间隔着一道缝（RenderPreview 里的 off）：鼠标从胶囊挪到卡片上要经过它
-bool CapsuleGapHit(const RectI& a, const RectI& b, PointI p)
-{
-    int x0, x1, y0, y1;
-    if (a.right <= b.left || b.right <= a.left) // 左右排着：缝是中间那一竖条
-    {
-        x0 = Min(a.right, b.right); x1 = Max(a.left, b.left);
-        y0 = Min(a.top, b.top); y1 = Max(a.bottom, b.bottom);
-    }
-    else if (a.bottom <= b.top || b.bottom <= a.top) // 上下排着：中间那一横条
-    {
-        y0 = Min(a.bottom, b.bottom); y1 = Max(a.top, b.top);
-        x0 = Min(a.left, b.left); x1 = Max(a.right, b.right);
-    }
-    else return false; // 叠在一起，没有缝
-    return p.x >= x0 && p.x < x1 && p.y >= y0 && p.y < y1;
-}
-
-bool NoteWin::TestPreviewAt(PointI p) const
-{
-    if (!preview || !Wnd::IsVisible(preview)) return false;
-    RectI r = Wnd::ScreenBounds(preview);
-    return p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom;
 }
 
 bool NoteWin::OtherScreenAt(int x, int y) const { return Wnd::OnScreen(x, y); }
@@ -1932,26 +2008,17 @@ bool NoteWin::OtherScreenAt(int x, int y) const { return Wnd::OnScreen(x, y); }
 void NoteWin::OnHideTimer()
 {
     Wnd::KillTimer(win, TimerHide);
-    PointI pt = Wnd::CursorScreen();
-    RectI r = Wnd::ScreenBounds(win);
-    auto in = [](const RectI& a, PointI p) { return p.x >= a.left && p.x < a.right && p.y >= a.top && p.y < a.bottom; };
-    bool overMe = in(r, pt);
-    bool overPreview = false, inGap = false;
-    if (preview && Wnd::IsVisible(preview))
-    {
-        RectI pr = Wnd::ScreenBounds(preview);
-        overPreview = in(pr, pt);
-        inGap = !overMe && !overPreview && CapsuleGapHit(r, pr, pt);
-    }
-    if (!d->collapsed || overMe || overPreview || inGap || peeking)
-    {
-        // 还在胶囊或卡片上（离开的消息可能漏了）：隔一会儿再看；在两者之间的缝里：很快再看，出了缝就收
-        if (d->collapsed && (overMe || overPreview || inGap)) ScheduleCapsuleHide(inGap ? 30 : 700);
-        return;
-    }
-    ClosePreview();
-    if (capHidden || !(dockL || dockR || dockT || dockB)) return;
-    RectI wa = WorkAreaPx();
+    if (opened) { CheckClose(); return; }
+    if (!d->collapsed) return;
+    // 还在胶囊上（离开的消息可能漏了）：隔一会儿再看
+    if (InRect(Wnd::ScreenBounds(win), Wnd::CursorScreen())) { ScheduleCapsuleHide(); return; }
+    TuckCapsule();
+}
+
+void NoteWin::TuckCapsule()
+{
+    if (!Capsule() || capHidden || peeking || !(dockL || dockR || dockT || dockB)) return;
+    RectI r = Wnd::ScreenBounds(win), wa = WorkAreaPx();
     int w = r.right - r.left, h = r.bottom - r.top, x = r.left, y = r.top;
     int strip = (int)(5 * Scale());
     // 优先左右缩进；缩进方向那边要是挨着另一块屏幕就不缩，免得跑到那块屏上
@@ -1974,153 +2041,6 @@ void NoteWin::SlideTo(int x, int y)
     slideStart = TickMs();
     sliding = true;
     Wnd::SetTimer(win, TimerSlide, 8);
-}
-
-// ---- 悬停预览卡片：单独一个分层窗口，画出所有条目 ----
-void NoteWin::ShowPreview()
-{
-    if (!d->collapsed || dragIndex >= 0) return;
-    if (!preview)
-    {
-        if (!previewHandler) previewHandler = new NotePreview(this);
-        RectI r = Wnd::ScreenBounds(win);
-        preview = Wnd::NewPopup(previewHandler, Wnd::Native(win), r.left, r.top, Str(L"DeskNote 预览"));
-    }
-    if (!preview) return;
-    RenderPreview();
-    Wnd::ShowNoActivate(preview);
-}
-
-void NoteWin::ClosePreview()
-{
-    if (preview) { Window* p = preview; preview = nullptr; Wnd::Destroy(p); }
-    previewHover = false;
-}
-
-void NoteWin::RenderPreview()
-{
-    if (!preview) return;
-    float S = Scale();
-    float fs = (float)d->fontSize, ts = Min(TitleSize(d), 18.f), lineH = LineH(d);
-    const float padX = 16, padT = 12, padB = 12, maxW = 360, maxH = 460;
-    NoteFont ft = MakeFormat(ts, 700, false);
-    NoteFont fb = MakeFormat(fs, d->fontWeight, true);
-    TextLayout* lt = MakeLayout(d->title, ft, maxW - 2 * padX, 0);
-    float contentW = Min(LayoutWidth(lt), maxW - 2 * padX);
-    float markW = d->checkboxes ? CheckColW(d) : R0(fs * 0.9f);
-    float gap = R0(fs * 0.35f);
-    Vec<TextLayout*> ls;
-    float h = padT + LayoutHeight(lt) + 8;
-    if (d->items.n == 0)
-    {
-        TextLayout* l = MakeLayout(Str(L"（空）"), fb, maxW - 2 * padX, lineH);
-        contentW = Max(contentW, LayoutWidth(l));
-        ls.Push(l);
-        h += LayoutHeight(l);
-    }
-    // 子级：按层级缩进，收起的子项不画（父项右边写子项计数）
-    Vec<int> shown;
-    float indW = d->checkboxes ? CheckColW(d) : R0(fs * 1.2f); // 有勾选框时子项的勾选框对齐父项的文字（和便签里一样）
-    for (int i = 0; i < d->items.n; i++)
-    {
-        const NoteItem& it = d->items[i];
-        float ind = it.level * indW;
-        float right = ChipWidth(d, it) + RightExtra(d, i);
-        float avail = maxW - 2 * padX - ind - markW - (right > 0 ? right + 8 : 0);
-        TextLayout* l = ItemLayout(d, it, fb, avail, false, true);
-        contentW = Max(contentW, Min(LayoutWidth(l), avail) + ind + markW + (right > 0 ? right + 8 : 0));
-        ls.Push(l);
-        shown.Push(i);
-        h += Max(lineH, LayoutHeight(l)) + gap;
-        if (it.fold) i = SubtreeEnd(d->items, i) - 1;
-    }
-    float W = R0(contentW + 2 * padX), H = R0(Min(h - gap + padB, maxH));
-    int pw = (int)(W * S + 0.99f), ph = (int)(H * S + 0.99f);
-    if (Painter* rt = Wnd::BeginPaint(preview, pw, ph))
-    {
-        Gfx::GrayscaleText(rt);
-        Ui::Fill(rt, RectF(0, 0, W, H), 8, Argb(d->bgColor, (float)Max(d->opacity, 0.94)));
-        Ui::Stroke(rt, RectF(0, 0, W, H), 8, Argb(d->textColor, 0.16f), 1);
-        Gfx::PushClip(rt, RectF(0, 0, W, H - padB / 2));
-        float y = padT;
-        Gfx::Draw(rt, lt, padX, y, Argb(d->textColor, 1));
-        y += LayoutHeight(lt) + 8;
-        for (int i = 0; i < ls.n; i++)
-        {
-            if (d->items.n == 0) { Gfx::Draw(rt, ls[i], padX, y, Argb(d->textColor, 0.55f)); break; }
-            int idx = shown[i];
-            const NoteItem& it = d->items[idx];
-            bool done = d->checkboxes && it.done;
-            float x0 = padX + it.level * indW;
-            if (d->checkboxes)
-            {
-                float size = CheckSize(d);
-                DrawCheck(rt, d, x0, y + (lineH - size) / 2, size, it.done, false, 1);
-            }
-            else Ui::Circle(rt, x0 + 4, y + lineH / 2, 2.5f, Argb(d->textColor, 0.55f));
-            Gfx::Draw(rt, ls[i], x0 + markW, y, Argb(d->textColor, done ? 0.45f : 1.f));
-            float rx = W - padX;
-            if (it.hasRemind)
-            {
-                rx -= ChipWidth(d, it);
-                DrawChip(rt, d, it, rx, y + (lineH - ChipH(d)) / 2, done ? 0.5f : 1.f);
-                rx -= 6;
-            }
-            if (it.note.n)
-            {
-                rx -= LinkIconW(d);
-                Ui::Icon(rt, 0xE8A7, rx + LinkIconW(d) / 2, y + lineH / 2, ChipFont(d), Argb(d->textColor, 0.7f));
-                rx -= 2;
-            }
-            Str badge;
-            bool due = false;
-            if (FoldBadge(d, idx, &badge, &due))
-            {
-                float bw = BadgeWidth(d, badge), bh = ChipH(d), by = y + (lineH - bh) / 2;
-                u32 c = due ? DueColor : d->textColor;
-                Ui::Fill(rt, RectF(rx - bw, by, rx, by + bh), bh / 2, Argb(c, due ? 0.22f : 0.12f));
-                Ui::Text(rt, badge, RectF(rx - bw, by, rx, by + bh), ChipFont(d), 600, Argb(c, due ? 1.f : 0.8f), Ui::Center);
-            }
-            y += Max(lineH, LayoutHeight(ls[i])) + gap;
-        }
-        Gfx::PopClip(rt);
-    }
-    // 往屏幕里面的方向弹出
-    RectI r = Wnd::ScreenBounds(win);
-    int off = (int)(6 * S), x, y;
-    if (dockR) { x = (capHidden ? dockedX : r.left) - pw - off; y = r.top; }
-    else if (dockL) { x = (capHidden ? dockedX + (r.right - r.left) : r.right) + off; y = r.top; }
-    else if (dockB) { x = r.left; y = r.top - ph - off; }
-    else { x = r.left; y = r.bottom + off; }
-    RectI wa = WorkAreaPx();
-    if (y + ph > wa.bottom) y = wa.bottom - ph;
-    if (y < wa.top) y = wa.top;
-    if (x + pw > wa.right) x = wa.right - pw;
-    if (x < wa.left) x = wa.left;
-    Wnd::Move(preview, x, y);
-    Wnd::EndPaint(preview);
-    for (int i = 0; i < ls.n; i++) Gfx::Free(ls[i]);
-    Gfx::Free(lt);
-}
-
-bool NoteWin::OnPreviewEvent(const Event& e)
-{
-    switch (e.type)
-    {
-    case EvMouseDown: if (e.button == MouseLeft) Expand(); return true;
-    case EvMouseMove:
-        if (!previewHover)
-        {
-            previewHover = true;
-            Wnd::KillTimer(win, TimerHide);
-        }
-        return true;
-    case EvMouseLeave:
-        previewHover = false;
-        OnHideTimer(); // 移开就收，和移上去弹出一样不等
-        return true;
-    }
-    return false;
 }
 
 // =====================================================================
@@ -2184,14 +2104,14 @@ void NoteWin::AddStyleItems(Ui::Menu& m)
     modes->Radio(CmdModeTopmost, L"置顶", L"总在其他窗口前面", d->mode == ModeTopmost);
     modes->Radio(CmdModeNormal, L"普通窗口", L"和其他程序一样，出现在任务栏", d->mode == ModeNormal);
     m.Check(CmdChecks, L"显示勾选框", d->checkboxes);
-    m.Item(CmdFold, d->collapsed ? L"展开" : L"折叠成胶囊", d->collapsed ? 0xE740 : 0xE73F);
+    if (opened) m.Item(CmdFold, L"固定展开", 0xE840);
+    else m.Item(CmdFold, d->collapsed ? L"展开" : L"折叠成胶囊", d->collapsed ? 0xE740 : 0xE73F);
 }
 
 // 便签管理里一张便签的「设置」：和右键菜单同一套，隐藏着的便签也能改（显示时按新设置）
 void NoteWin::ShowSettingsMenu(int sx, int sy, void* owner)
 {
     CommitEdit(true);
-    ClosePreview();
     Ui::Menu m;
     m.Header(d->title);
     if (win) m.Item(CmdRename, L"改标题", 0xE70F);
@@ -2221,15 +2141,14 @@ void NoteWin::OnContextMenu(int sx, int sy)
         if (InEditBox(ex, ey)) { EditContextMenu(sx, sy); return; }
     }
     CommitEdit(true);
-    ClosePreview();
     int target = NotEditing;
-    if (!d->collapsed)
+    if (!Capsule())
     {
         float px, py;
         Wnd::FromScreen(win, sx, sy, &px, &py);
         target = HitRow(py);
     }
-    bool onItem = !d->collapsed && target >= 0 && target < d->items.n;
+    bool onItem = !Capsule() && target >= 0 && target < d->items.n;
     Ui::Menu m;
     // 右键点在条目上：先列针对这一条的操作，标题行显示是哪一条
     if (onItem)
@@ -2311,8 +2230,10 @@ void NoteWin::OnContextMenu(int sx, int sy)
     if (menuChanged) Save();
     EndChange();
     if (menuChanged) SendToBottom();
+    // 菜单收了：临时展开着的，鼠标不在上面就收回去；胶囊到时间缩进去（命令可能删掉这张便签，所以在命令之前）
+    RequestClose();
+    ScheduleCapsuleHide();
     if (cmd) RunCommand(cmd, target);
-    if (win && d->collapsed) ScheduleCapsuleHide();
 }
 
 void NoteWin::DebugMenu(int sub)
@@ -2346,15 +2267,16 @@ void NoteWin::RunCommand(int cmd, int target)
     case CmdRename: Locate(); BeginEdit(TitleIndex); return;
     case CmdSettings: g_app->ShowSettings(); return;
     case CmdExit: g_app->Exit(); return;
-    case CmdAdd: Expand(); BeginEdit(d->items.n); return;
+    // 加东西：胶囊先展开（看得到加了什么）；临时展开着的不固定下来
+    case CmdAdd: if (Capsule()) Expand(); BeginEdit(d->items.n); return;
     case CmdAddImage:
     {
         Vec<Str> files;
-        if (Wnd::PickImages(win, files)) { Expand(); AddImageFiles(files); }
+        if (Wnd::PickImages(win, files)) { if (Capsule()) Expand(); AddImageFiles(files); }
         SendToBottom();
         return;
     }
-    case CmdPasteImage: Expand(); PasteImage(); return;
+    case CmdPasteImage: if (Capsule()) Expand(); PasteImage(); return;
     }
     if (cmd >= CmdLinkTo && cmd < CmdLinkTo + 100)
     {
@@ -2365,7 +2287,7 @@ void NoteWin::RunCommand(int cmd, int target)
     if (cmd >= CmdAddLink && cmd < CmdAddLink + 100)
     {
         int k = cmd - CmdAddLink;
-        if (k < g_app->notes.n) { Expand(); LinkItem(d->items.n, g_app->notes[k]); }
+        if (k < g_app->notes.n) { if (Capsule()) Expand(); LinkItem(d->items.n, g_app->notes[k]); }
         return;
     }
     switch (cmd)
@@ -2526,7 +2448,7 @@ int NoteWin::CursorAt(Window*, float xd, float yd)
 {
     int cur = CursorArrow;
     if (Editing() && InEditBox(xd, yd) && !HitEdge(xd, yd)) cur = CursorIBeam;
-    else if (!d->collapsed && dragIndex < 0)
+    else if (!Capsule() && dragIndex < 0)
     {
         switch (HitEdge(xd, yd))
         {
@@ -2558,7 +2480,7 @@ int NoteWin::CursorAt(Window*, float xd, float yd)
 // 只是拖着挪位置时（跨屏时系统会按旧屏的像素摆窗口），保持便签自己的大小
 bool NoteWin::KeepSizeOnMove(Window*, float* width, float* height)
 {
-    if (d->collapsed) return false;
+    if (Capsule()) return false;
     *width = (float)d->width;
     *height = (float)d->height;
     return true;
@@ -2566,15 +2488,47 @@ bool NoteWin::KeepSizeOnMove(Window*, float* width, float* height)
 
 bool NoteWin::MinSize(Window*, float* width, float* height)
 {
-    if (d->collapsed) return false;
+    if (Capsule()) return false;
     *width = 160;
     *height = 120;
     return true;
 }
 
+// 正在处理的便签事件，一层层叠着：菜单、对话框、系统拖动会在处理事件的中途另跑一轮消息循环，期间进来的事件压在上面。
+// 只比指针、不解引用（处理中途便签可能被删掉）
+static NoteWin* g_eventStack[32];
+static int g_eventDepth = 0;
+
 bool NoteWin::OnEvent(Window* w, const Event& e)
 {
     if (!win || w != win) return false;
+    // 临时展开着按下、松开鼠标：过一会儿看一眼该不该收（点出来的菜单、对话框、拖动结束时，鼠标可能已经在外面了）
+    if (opened && (e.type == EvMouseDown || e.type == EvMouseUp)) RequestClose();
+    if (g_eventDepth < 32) g_eventStack[g_eventDepth] = this;
+    g_eventDepth++;
+    bool r = HandleEvent(e);
+    g_eventDepth--;
+    return r;
+}
+
+// 这张便签有事件处理到一半，正等着菜单、对话框、系统拖动结束（在它自己的事件里调：最里面那层是自己）
+bool NoteWin::InNestedLoop() const
+{
+    int n = 0;
+    for (int i = 0; i < g_eventDepth && i < 32; i++) if (g_eventStack[i] == this) n++;
+    return n > 1 || g_eventDepth > 32;
+}
+
+void NoteWin::TestNested(void (*fn)(void*), void* ctx)
+{
+    if (g_eventDepth < 32) g_eventStack[g_eventDepth] = this;
+    g_eventDepth++;
+    fn(ctx);
+    g_eventDepth--;
+}
+
+bool NoteWin::HandleEvent(const Event& e)
+{
     switch (e.type)
     {
     case EvMouseDown:
@@ -2604,24 +2558,24 @@ bool NoteWin::OnEvent(Window* w, const Event& e)
             return true;
         }
         bool entered = false;
+        float mx = e.x, my = e.y;
         if (!hover)
         {
             hover = true;
             entered = true;
-            if (d->collapsed)
+            Wnd::KillTimer(win, TimerHide); // 胶囊不缩进去；临时展开的回来了，不收
+            if (Capsule() && !noHoverOpen)
             {
-                Wnd::KillTimer(win, TimerHide);
-                if (capHidden) { capHidden = false; SlideTo(dockedX, dockedY); }
-                ShowPreview();
-                return true;
+                Open(); // 悬停直接展开成便签（临时的），移开再收回胶囊
+                Wnd::CursorPos(win, &mx, &my); // 窗口变了大小和位置，按现在的窗口算
             }
         }
-        if (!d->collapsed)
+        if (!Capsule())
         {
             // 鼠标所在的行、按钮变了才重画
-            int row = HitRow(e.y);
-            if (row >= d->items.n || HitEdge(e.x, e.y)) row = -1;
-            int b = HitToolbar(e.x, e.y);
+            int row = HitRow(my);
+            if (row >= d->items.n || HitEdge(mx, my)) row = -1;
+            int b = HitToolbar(mx, my);
             if (row != hoverRow || b != hoverBtn || entered) { hoverRow = row; hoverBtn = b; Render(); }
         }
         return true;
@@ -2630,12 +2584,13 @@ bool NoteWin::OnEvent(Window* w, const Event& e)
         hover = false;
         hoverRow = -1;
         hoverBtn = 0;
-        if (d->collapsed) OnHideTimer(); // 移开就收（移到预览卡片上或两者之间的缝里不收），和移上去弹出一样不等
+        if (opened) CheckClose(); // 移开就收，和移上去展开一样不等（离窗口不到一圈余量、手上有没做完的事时先不收）
+        if (Capsule()) { noHoverOpen = false; OnHideTimer(); } // 胶囊：移开就缩进去
         else Render();
         return true;
     case EvWheel:
     {
-        if (d->collapsed) return true;
+        if (Capsule()) return true;
         float H;
         Wnd::ClientSize(win, nullptr, &H);
         float maxScroll = Max(0.f, contentHeight - (H - PadTop - PadBottom));
@@ -2689,7 +2644,7 @@ bool NoteWin::OnEvent(Window* w, const Event& e)
                 if (i > start) files.Push(e.files.Sub(start, i - start));
                 start = i + 1;
             }
-        if (d->collapsed) Expand();
+        if (Capsule()) Expand();
         AddImageFiles(files);
         SendToBottom();
         return true;
@@ -2702,7 +2657,8 @@ bool NoteWin::OnEvent(Window* w, const Event& e)
         }
         return true;
     case EvMoveEnd:
-        if (!d->collapsed) Render(); // 拖到缩放不同的屏上以后，按这块屏重新定大小
+        if (opened) Reanchor(); // 临时展开时拖过：收回时胶囊跟着去
+        if (!Capsule()) Render(); // 拖到缩放不同的屏上以后，按这块屏重新定大小
         SaveLayout();
         return true;
     case EvAppActivate:
@@ -2710,7 +2666,7 @@ bool NoteWin::OnEvent(Window* w, const Event& e)
         if (!e.button && g_app->peeking) g_app->EndPeek();
         return false;
     case EvUserResize:
-        if (!d->collapsed)
+        if (!Capsule())
         {
             float S = Scale();
             int pw = (int)(d->width * S + 0.5), ph = (int)(d->height * S + 0.5);

@@ -33,9 +33,6 @@ struct RowInfo
     float boxLeft, chevLeft, chevW, badgeLeft, badgeRight, linkLeft, textW;
 };
 
-struct NotePreview;
-bool CapsuleGapHit(const RectI& a, const RectI& b, PointI p); // p 在胶囊 a 和预览卡片 b 之间的缝里
-
 class NoteWin : public WinHandler
 {
 public:
@@ -61,8 +58,10 @@ public:
     void BringOnScreen();
     void BeginPeek();
     void EndPeek();
-    void Expand();
+    void Expand();                    // 胶囊（或临时展开着的）变回普通便签
     void Collapse();
+    void Open();                      // 胶囊临时展开成便签（悬停时；不存盘），移开再收回胶囊
+    bool Opened() const { return opened; }
     void OnRemindersFired();
     void AddItem(const Str& text);    // 末尾加一条（快速添加）
     // 图片（gopan doc/39 八）：存进数据目录 images\ 后在末尾各加一条
@@ -82,7 +81,7 @@ public:
     float Scale() const;
 
     // 自测、调界面用
-    void DebugPreview() { Collapse(); ShowPreview(); Wnd::KillTimer(win, 1); }
+    void DebugCapsuleHover() { Collapse(); Open(); hover = true; hoverBtn = 3; Render(); Wnd::KillTimer(win, 1); } // 悬停胶囊临时展开、鼠标在「固定展开」上
     void DebugMenu(int sub);
     void DebugReminder(int i) { EditReminder(i); }
     static bool debugNoFocus; // 调界面用：进入编辑时不抢前台和键盘焦点（截图时别吃掉用户正在打的字）
@@ -105,7 +104,9 @@ public:
     bool TestCheckPoint(int index, float* x, float* y); // 第 index 条勾选框的中心（窗口 DIP）
     bool TestDocked() const { return dockL || dockR || dockT || dockB; }
     bool TestCapHidden() const { return capHidden; }
-    bool TestPreviewAt(PointI p) const; // 悬停预览开着，而且 p（屏幕坐标）在它上面
+    bool TestNear(PointI p) const;    // p（屏幕坐标）在窗口上或窗口外那一圈余量里（临时展开着时离开不收的范围）
+    void TestNoHoverOpen(bool on) { noHoverOpen = on; }
+    void TestNested(void (*fn)(void*), void* ctx); // 在这张便签的一层事件处理里跑 fn（像菜单、对话框开着时那样）
     int TestVisibleRows() const { return rows.n; }
     void TestShift(int i, int delta) { ShiftItem(i, delta); }
     void TestToggleFold(int i) { ToggleFold(i); }
@@ -131,10 +132,10 @@ public:
     bool KeepSizeOnMove(Window* w, float* width, float* height) override;
     bool MinSize(Window* w, float* width, float* height) override;
     bool WantsIme(Window* w) override { (void)w; return Editing(); }
+    bool ActivateOnClick(Window* w) override { (void)w; return !opened; } // 临时展开时点勾选框之类不抢前台（编辑时 BeginEdit 自己激活）
 
 private:
-    friend struct NotePreview;
-    bool OnPreviewEvent(const Event& e);
+    bool HandleEvent(const Event& e);
 
     // 编辑
     int editIndex = NotEditing;
@@ -244,19 +245,28 @@ private:
     bool dockL = false, dockR = false, dockT = false, dockB = false;
     int slideFromX = 0, slideFromY = 0, slideToX = 0, slideToY = 0;
     u64 slideStart = 0;
-    Window* preview = nullptr;
-    NotePreview* previewHandler = nullptr;
-    bool previewHover = false;
+    bool noHoverOpen = false;         // 刚点了「折叠成胶囊」，鼠标还在胶囊上：移开前悬停不展开
+    bool Capsule() const { return d->collapsed && !opened; } // 现在画成胶囊
     void EnterCollapsed();
     void SnapCapsule();
     void ScheduleCapsuleHide(int ms = 700);
     void OnHideTimer();
+    void TuckCapsule();               // 贴边的胶囊缩进屏幕边里
     bool OtherScreenAt(int x, int y) const;
     void SlideTo(int x, int y);
-    void ShowPreview();
-    void ClosePreview();
-    void RenderPreview();
     void ResizeTo(int w, int h);
+    // 临时展开：收回时胶囊回到 anchorX / anchorY（alignR / alignB：那是胶囊的右 / 下边，否则是左 / 上边）
+    bool opened = false;
+    bool alignR = false, alignB = false;
+    int anchorX = 0, anchorY = 0, capW = 0, capH = 0;
+    RectI openRect = {};              // 展开后（或上次拖完）窗口在哪：拖过才重新定收回的位置
+    void* prevForeground = nullptr;   // 展开前的前台窗口：收回时便签还在前台就还给它
+    void PlaceNear(const RectI& c, bool right, bool bottom); // 便签展开在胶囊 c 处：贴右 / 下边的朝屏幕里面展开，不跑出屏幕
+    void Reanchor();
+    void RequestClose();              // 稍后看一眼该不该收（手上的活刚做完时调）
+    void CheckClose();
+    void CloseOpened();
+    bool InNestedLoop() const;
 
 };
 

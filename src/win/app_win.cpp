@@ -265,7 +265,7 @@ extern "C" void __stdcall Start()
     else if (open.StartsWith(L"edit") && open.n > 4 && g_app->notes.n) g_app->notes[0]->DebugEdit((int)ParseInt(open.Sub(4), 0));
     else if (open.Eq(L"edit") && g_app->notes.n) g_app->notes[0]->BeginEdit(0);            // 调界面用
     else if (open.Eq(L"capsule") && g_app->notes.n) g_app->notes[0]->Collapse();
-    else if (open.Eq(L"preview") && g_app->notes.n) g_app->notes[0]->DebugPreview();
+    else if (open.Eq(L"caphover") && g_app->notes.n) g_app->notes[0]->DebugCapsuleHover();
     else if (open.Eq(L"manage")) g_app->ShowManage();
     else if (open.Eq(L"quickadd")) g_app->ShowQuickAdd();
     else if (open.Eq(L"managemenu") && g_app->notes.n)

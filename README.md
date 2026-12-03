@@ -17,7 +17,7 @@ exe 没有代码签名，第一次从网上下载运行时 Windows 可能提示�
 - 图片：Ctrl+V 粘贴截图或复制的图片，把图片文件拖到便签上，或右键「添加图片…」；点图片用系统的看图程序打开，双击改说明文字
 - 提醒：条目右侧的提醒标签，到点弹系统通知并变红；可以每天 / 工作日 / 每周重复（到点后顺延到下一次）；程序没开着时错过的提醒下次打开补上
 - 外观：右键菜单「外观」里直接调背景/文字颜色、不透明度、字号、粗细、文字阴影，实时生效
-- 胶囊：折叠后贴边自动缩进，鼠标移上去滑出并显示预览卡片
+- 胶囊：折叠后贴边自动缩进；鼠标移上去直接展开成便签，能勾选、编辑、右键，移开就收回（正在编辑、菜单或对话框开着时不收）；点标题栏的图钉固定展开
 - 全局快捷键（默认 Ctrl+Alt+N）把所有便签临时提到最前；托盘菜单
 - 快速添加（默认 Ctrl+Alt+J）：弹出小输入框，回车就加到选定的便签（便签右键菜单里选）
 - 便签管理：所有便签一览、搜索，单独隐藏某张（只在这台电脑上）、定位、改设置
@@ -26,7 +26,7 @@ exe 没有代码签名，第一次从网上下载运行时 Windows 可能提示�
 - 界面跟随系统深浅色和强调色（Win11 样式）
 - 有新版时提醒（每天问一次 GitHub Releases，不会自动下载）
 
-<p align="center"><img src="docs/images/capsule.png" width="360" alt="胶囊和悬停预览"></p>
+<p align="center"><img src="docs/images/capsule.png" width="480" alt="胶囊和鼠标移上去展开的便签"></p>
 <p align="center"><img src="docs/images/dialogs.png" width="760" alt="快速添加、设置提醒、设置、便签管理"></p>
 
 ## 构建与运行
@@ -70,7 +70,7 @@ C 风格 C++，不带 C 运行库（自己的内存、字符串、JSON），Dire
 - 核心测试（只测 `src/core`，各平台同一套）：Windows `tests\coretest.cmd`；Linux / macOS `sh tests/coretest.sh`（要 C++17 编译器；还会检查 `src/ui` 能不能编译）
 - 独立数据目录：`DeskNote.exe --data <目录>`（不影响正在用的便签，也不改开机自启）
 - 内存诊断：`DeskNote.exe --data <测试目录> --memdiag <结果文件>`
-- 直接打开界面：`--open trash|settings|reminder|edit|capsule|preview|hover|menu|menu1|menu2|traymenu`；`--theme light|dark` 强制深浅色
+- 直接打开界面：`--open trash|settings|reminder|edit|capsule|caphover|hover|menu|menu1|menu2|traymenu`；`--theme light|dark` 强制深浅色
 - 图标：`powershell -File tools\make-icon.ps1 DeskNote.ico`
 
 ## 历史

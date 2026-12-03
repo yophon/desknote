@@ -83,6 +83,7 @@ struct WinHandler
     virtual bool KeepSizeOnMove(Window* w, float* width, float* height) { (void)w; (void)width; (void)height; return false; } // 只是拖动（没改大小）时保持这个大小（DIP）
     virtual bool MinSize(Window* w, float* width, float* height) { (void)w; (void)width; (void)height; return false; } // 拖边框最小到多大（DIP）
     virtual bool WantsIme(Window* w) { (void)w; return false; }           // 自己画输入法组字（正在编辑）
+    virtual bool ActivateOnClick(Window* w) { (void)w; return true; }     // 点一下要不要变成活动窗口（便签窗口才问）
 };
 
 struct WinDesc
@@ -130,7 +131,7 @@ namespace Wnd
     void* Native(Window* w);                  // 平台的窗口句柄（只给平台代码用）
     WinHandler* Handler(Window* w);
 
-    // ---- 弹出窗口：无边框、整窗透明（自己画全部像素）、不抢焦点、总在最前（菜单、悬停预览）----
+    // ---- 弹出窗口：无边框、整窗透明（自己画全部像素）、不抢焦点、总在最前（菜单）----
     Window* NewPopup(WinHandler* h, void* owner, int x, int y, const Str& title); // 建在屏幕 (x, y) 处（决定用哪块屏的缩放）；先不显示
     void SetBounds(Window* w, int x, int y, int width, int height); // 屏幕像素（弹出窗口会重新放到最前）
     void ShowNoActivate(Window* w);
@@ -163,6 +164,9 @@ namespace Wnd
     void Hide(Window* w);
     void Activate(Window* w);                 // 带到前台并拿到键盘焦点
     void Foreground(Window* w);               // 只带到前台
+    bool IsForeground(Window* w);             // 现在是不是前台窗口
+    void* ForegroundNative();                 // 现在的前台窗口（平台句柄，可能是别的程序的）
+    void RestoreForeground(void* native);     // 前台还给它（ForegroundNative 拿到的；窗口没了就不管）
     void DragMove(Window* w);                 // 交给系统拖着走，松开鼠标后才返回
     void DragResize(Window* w, int edge);     // 交给系统拖边框：1 左 2 右 3 上 4 左上 5 右上 6 下 7 左下 8 右下
 

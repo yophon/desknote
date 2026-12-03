@@ -537,7 +537,7 @@ static LRESULT CALLBACK NoteProc(HWND hw, UINT m, WPARAM wp, LPARAM lp)
     switch (m)
     {
     case WM_NCHITTEST: return HTCLIENT;
-    case WM_MOUSEACTIVATE: return MA_ACTIVATE;
+    case WM_MOUSEACTIVATE: return w->h->ActivateOnClick(w) ? MA_ACTIVATE : MA_NOACTIVATE;
     case WM_SETCURSOR:
     {
         POINT p;
@@ -804,6 +804,9 @@ namespace Wnd
     void Hide(Window* w) { ShowWindow(w->hwnd, SW_HIDE); }
     void Activate(Window* w) { SetForegroundWindow(w->hwnd); SetFocus(w->hwnd); }
     void Foreground(Window* w) { SetForegroundWindow(w->hwnd); }
+    bool IsForeground(Window* w) { return GetForegroundWindow() == w->hwnd; }
+    void* ForegroundNative() { return GetForegroundWindow(); }
+    void RestoreForeground(void* native) { if (native && IsWindow((HWND)native)) SetForegroundWindow((HWND)native); }
     void DragMove(Window* w)
     {
         ReleaseCapture();

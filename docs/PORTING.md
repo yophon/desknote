@@ -36,7 +36,7 @@
 
 - `tests\selftest.ps1`：回归测试（目前 67 项）。
 - `tests\coretest.cmd` / `tests/coretest.sh`：核心测试，Windows、Linux 各跑一遍。
-- 截图对比：改动前后的程序用同一份测试数据打开各个界面（`--open trash|settings|reminder|edit1|edit2|edit3|capsule|preview|hover|menu|menu1|menu2|traymenu|manage|managemenu`），逐像素比较。第一张便签不能是隐藏或胶囊状态，否则这些入口测不到它。
+- 截图对比：改动前后的程序用同一份测试数据打开各个界面（`--open trash|settings|reminder|edit1|edit2|edit3|capsule|caphover|hover|menu|menu1|menu2|traymenu|manage|managemenu`），逐像素比较。第一张便签不能是隐藏或胶囊状态，否则这些入口测不到它。
 
 ## 已知要在各平台外壳里处理的事
 

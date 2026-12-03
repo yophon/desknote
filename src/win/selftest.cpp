@@ -656,6 +656,7 @@ static void Phase1(const Str& server, const Str& key)
             Pump(100);
             GetWindowRect(h, &wr);
             Check(L"交互：胶囊靠近右边就贴上去", t->TestDocked() && wr.right == wa.right, Num(wa.right - wr.right));
+            RECT cap = wr;
             POINT cur;
             GetCursorPos(&cur);
             bool cursorOver = PtInRect(&wr, cur) != FALSE;
@@ -665,27 +666,59 @@ static void Phase1(const Str& server, const Str& key)
             GetWindowRect(h, &wr);
             if (cursorOver || neighbor) Check(L"交互：贴边胶囊到时间缩进去（跳过：鼠标在上面或右边挨着别的屏）", true);
             else Check(L"交互：贴边胶囊到时间缩进去", t->TestCapHidden() && wr.left >= wa.right - 10, Num(wa.right - wr.left));
-            // 移上去弹出、移开立即缩回去（不等 700ms 的定时器）：发一条移动，再发离开
+            // 悬停缩进去的细条：直接展开成便签（临时的，不存盘），贴着右边朝屏幕里展开；移开立即收回胶囊、缩进去
             if (!cursorOver && !neighbor && t->TestCapHidden())
             {
+                int want = (int)(t->d->width * GetDpiForWindow(h) / 96.0 + 0.5);
                 SendMessageW(h, WM_MOUSEMOVE, 0, MAKELPARAM(2, 2));
-                bool shown = !t->TestCapHidden();
-                GetCursorPos(&cur);
-                bool overCard = t->TestPreviewAt(PointI{ cur.x, cur.y });
-                SendMessageW(h, WM_MOUSELEAVE, 0, 0);
-                Pump(300);
                 GetWindowRect(h, &wr);
-                if (overCard) Check(L"交互：移开胶囊立即缩回去（跳过：鼠标在预览卡片上）", true);
-                else Check(L"交互：移开胶囊立即缩回去", shown && t->TestCapHidden() && !t->TestPreviewAt(PointI{ cur.x, cur.y }) && wr.left >= wa.right - 10, Num(wa.right - wr.left));
-            }
-            {
-                RectI cap = { 1000, 200, 1040, 236 }, card = { 700, 200, 994, 500 }; // 贴右边：卡片在左边，中间缝 6 像素
-                Check(L"胶囊和卡片之间的缝", CapsuleGapHit(cap, card, PointI{ 996, 210 }) && CapsuleGapHit(cap, card, PointI{ 996, 450 })
-                    && !CapsuleGapHit(cap, card, PointI{ 1010, 300 }) && !CapsuleGapHit(cap, card, PointI{ 996, 520 })
-                    && CapsuleGapHit(RectI{ 100, 500, 300, 536 }, RectI{ 100, 200, 300, 494 }, PointI{ 150, 497 }));
+                Check(L"交互：悬停缩进的胶囊直接展开成便签", t->Opened() && !t->TestCapHidden() && wr.right == wa.right && wr.top == cap.top && wr.right - wr.left == want,
+                      Num(wr.right - wr.left));
+                Check(L"交互：悬停展开不改折叠状态", t->d->collapsed);
+                GetCursorPos(&cur);
+                bool closeBy = t->TestNear(PointI{ cur.x, cur.y });
+                // 正在编辑：移开不收，编辑完才收
+                t->BeginEdit(t->d->items.n);
+                SendMessageW(h, WM_MOUSELEAVE, 0, 0);
+                Pump(100);
+                Check(L"交互：临时展开时正在编辑，移开不收", t->Opened() && t->Editing());
+                t->CommitEdit(true);
+                Pump(400);
+                GetWindowRect(h, &wr);
+                if (closeBy) Check(L"交互：编辑完收回胶囊（跳过：鼠标在便签旁边）", true);
+                else Check(L"交互：编辑完收回胶囊、缩进去", !t->Opened() && t->TestCapHidden() && wr.left >= wa.right - 10, Num(wa.right - wr.left));
+                // 再悬停，直接移开
+                SendMessageW(h, WM_MOUSEMOVE, 0, MAKELPARAM(2, 2));
+                bool reopened = t->Opened();
+                SendMessageW(h, WM_MOUSELEAVE, 0, 0);
+                Pump(400);
+                GetWindowRect(h, &wr);
+                if (closeBy) Check(L"交互：移开立即收回胶囊（跳过：鼠标在便签旁边）", true);
+                else Check(L"交互：移开立即收回胶囊", reopened && !t->Opened() && t->TestCapHidden() && t->d->collapsed && wr.left >= wa.right - 10, Num(wa.right - wr.left));
+                // 菜单、对话框、系统拖动开着（事件处理到一半另跑消息循环）：移开不收，关了才收
+                SendMessageW(h, WM_MOUSEMOVE, 0, MAKELPARAM(2, 2));
+                t->TestNested([](void* p) { SendMessageW((HWND)p, WM_MOUSELEAVE, 0, 0); Pump(150); }, h);
+                bool heldInLoop = t->Opened();
+                Pump(400);
+                if (closeBy) Check(L"交互：菜单开着时移开不收，关了才收（跳过：鼠标在便签旁边）", true);
+                else Check(L"交互：菜单开着时移开不收，关了才收", heldInLoop && !t->Opened() && t->TestCapHidden());
+                // 窗口外一圈余量：划过头几个像素不算离开
+                SendMessageW(h, WM_MOUSEMOVE, 0, MAKELPARAM(2, 2));
+                GetWindowRect(h, &wr);
+                Check(L"交互：窗口外一圈余量里不算离开", t->TestNear(PointI{ wr.left - 4, wr.top + 10 }) && !t->TestNear(PointI{ wr.left - 40, wr.top + 10 }));
+                // 固定展开：变回普通便签
+                bool opened = t->Opened();
+                t->Expand();
+                Check(L"交互：临时展开的能固定下来", opened && !t->Opened() && !t->d->collapsed);
             }
             t->Expand();
             Check(L"交互：缩进的胶囊能展开", !t->d->collapsed && t->win != nullptr);
+            // 刚点了折叠、鼠标还在上面：移开以前悬停不展开
+            t->Collapse();
+            t->TestNoHoverOpen(true); // 真鼠标不一定在上面：直接设上
+            SendMessageW(h, WM_MOUSEMOVE, 0, MAKELPARAM(2, 2));
+            Check(L"交互：刚折叠时鼠标在胶囊上，不马上又展开", !t->Opened() && t->d->collapsed);
+            t->Expand();
         }
         app->DeleteNote(t, false);
         Pump(200);
