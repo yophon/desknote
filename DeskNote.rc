@@ -16,6 +16,7 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "DeskNote"
       VALUE "FileVersion", APP_VERSION_A
+      VALUE "LegalCopyright", "Copyright (c) 2026 yophon"
       VALUE "ProductName", "DeskNote"
       VALUE "ProductVersion", APP_VERSION_A
     END
